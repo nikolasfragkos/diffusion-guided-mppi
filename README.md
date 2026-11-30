@@ -33,6 +33,27 @@ pip install -r requirements.txt
 
 ## How to run
 
+Activate the virtual environment first (`source .venv/bin/activate` on Ubuntu, `.venv\Scripts\activate` on Windows), then run each script from the repository root. The commands are the same on both systems. Figures are written to `results/`, which is created if missing.
+
+### `python env.py`
+
+Environment, dynamics and the obstacle-blind PD baseline.
+
+- Prints a dynamics check: a constant input u = (1, 0) for 10 steps from rest must give p_x = 0.5 m and v_x = 1 m/s (exact zero-order-hold discretization, so the error is float32 rounding only).
+- Prints the outcome of the PD baseline (`success`, `collision` or `timeout`) for seeds 0-4. The PD controller drives straight at the goal, so it collides with the obstacle that every scene places on the start-goal line.
+- Saves:
+  - `results/scenes.png` and `results/scenes.pdf`: the scenes of seeds 0-4 (start, goal, obstacles, straight start-goal line).
+  - `results/pd_baseline.png`: the same scenes with the PD trajectory and its collision point.
+
+### `python cost.py`
+
+Shared trajectory cost and a timing benchmark.
+
+- Prints the cost and the number of colliding steps of three hand-made input sequences on scene 0: zero input, full acceleration towards the goal, and full acceleration into the left wall.
+- Times one batched rollout plus cost for N = 256, 1000 and 2048 random input sequences (mean and standard deviation over 50 calls) and estimates the time per control step of the expert MPPI (2048 samples x 3 iterations).
+- Saves:
+  - `results/random_rollouts.png`: 50 random rollouts from the start of scene 0, colored by trajectory cost (dark = cheap).
+
 ## References
 
 - G. Williams, P. Drews, B. Goldfain, J. M. Rehg, E. A. Theodorou, "Information Theoretic Model Predictive Control: Theory and Applications to Autonomous Driving", IEEE Transactions on Robotics, 2018.
