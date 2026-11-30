@@ -1,7 +1,9 @@
 """2D double-integrator environment with circular obstacles"""
 
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import matplotlib as mpl
 import numpy as np
@@ -221,6 +223,50 @@ def run_pd(scene: Scene, device: torch.device | str = "cpu") -> tuple[torch.Tens
     return torch.stack(traj), outcome
 
 
+def run_episode(controller: Any, scene: Scene, record: bool = False) -> dict[str, Any]:
+    """Run a controller with reset(scene) and act(state) -> u in closed loop until success, collision or timeout"""
+    st = scene_to_torch(scene)
+    controller.reset(scene)
+    x = st.x0
+    traj, inputs, ess, ms, debug = [x], [], [], [], []
+    collision = success = False
+    for _ in range(MAX_STEPS):
+        t0 = time.perf_counter()
+        u = controller.act(x.numpy())
+        ms.append(1e3 * (time.perf_counter() - t0))
+        u = torch.as_tensor(u, dtype=torch.float32).clamp(-U_MAX, U_MAX)
+        x = step(x[None], u[None])[0]
+        traj.append(x)
+        inputs.append(u)
+
+        dbg = getattr(controller, "debug", {})
+        if "ess" in dbg:
+            ess.append(float(dbg["ess"]))
+        if record:
+            debug.append({k: v.detach().cpu().clone() if torch.is_tensor(v) else v for k, v in dbg.items()})
+
+        if in_collision(x[:2], st.obstacles).item():
+            collision = True
+            break
+        if torch.linalg.norm(x[:2] - st.goal).item() < GOAL_TOL:
+            success = True
+            break
+
+    result = {
+        "trajectory": torch.stack(traj).numpy(),  # [T+1, 4]
+        "inputs": torch.stack(inputs).numpy(),  # [T, 2]
+        "success": success,
+        "collision": collision,
+        "timeout": not (success or collision),
+        "steps": len(inputs),
+        "mean_ess": float(np.mean(ess)) if ess else None,
+        "ms_per_step": float(np.mean(ms)),
+    }
+    if record:
+        result["debug"] = debug
+    return result
+
+
 def setup_style() -> None:
     """Select the Agg backend and apply the shared rcParams"""
     mpl.use("Agg")
@@ -268,6 +314,50 @@ def plot_trajectory(ax: Axes, traj: np.ndarray | torch.Tensor, **kwargs) -> Line
     return line
 
 
+def mark_collision(ax: Axes, p: np.ndarray | torch.Tensor) -> None:
+    """Red x with a white outline at a collision point [2]"""
+    from matplotlib import patheffects
+
+    ax.plot(
+        *np.asarray(p, dtype=float)[:2], "x", color=COLOR_COLLISION, markersize=8, markeredgewidth=2.0,
+        path_effects=[patheffects.withStroke(linewidth=4.0, foreground="white")], zorder=6, label="collision",
+    )
+
+
+def scene_figure(scenes: list[Scene], titles: list[str]):
+    """One row of scene panels with subfigure titles and axis labels; call setup_style() first"""
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(
+        1, len(scenes), figsize=(PANEL_SIZE * len(scenes), PANEL_SIZE + 0.4), layout="constrained"
+    )
+    for k, (ax, scene, title) in enumerate(zip(axes, scenes, titles)):
+        plot_scene(ax, scene)
+        ax.set_title(f"({chr(ord('a') + k)}) {title}")
+        ax.set_xlabel(XLABEL)
+    axes[0].set_ylabel(YLABEL)
+    return fig, axes
+
+
+def add_legend(axes, names: list[str]) -> None:
+    """Legend in the first panel with the named entries found in any panel"""
+    found = {}
+    for ax in axes:
+        for h, label in zip(*ax.get_legend_handles_labels()):
+            found.setdefault(label, h)
+    names = [n for n in names if n in found]
+    axes[0].legend([found[n] for n in names], names, loc="upper left")
+
+
+def save_figure(fig, name: str, suffixes: tuple[str, ...] = (".png",)) -> None:
+    """Save fig as results/<name><suffix> for each suffix"""
+    RESULTS_DIR.mkdir(exist_ok=True)
+    for suffix in suffixes:
+        out = RESULTS_DIR / f"{name}{suffix}"
+        fig.savefig(out, bbox_inches="tight")
+        print(f"saved {out}")
+
+
 if __name__ == "__main__":
     # Dynamics check: u = (1, 0) for 10 steps from rest gives p_x = 0.5*u*t^2 = 0.5 m, v_x = u*t = 1 m/s
     n_check = 10
@@ -279,55 +369,20 @@ if __name__ == "__main__":
     print(f"v_x = {vx:.7f} m/s, expected {t_end:.7f}, abs error {abs(vx - t_end):.2e}")
 
     setup_style()
-    import matplotlib.pyplot as plt
-    from matplotlib import patheffects
-
     seeds = range(5)
     scenes = [make_scene(s) for s in seeds]
-    RESULTS_DIR.mkdir(exist_ok=True)
 
-    def scene_figure(titles: list[str]):
-        """One row of scene panels with subfigure titles and axis labels"""
-        fig, axes = plt.subplots(
-            1, len(scenes), figsize=(PANEL_SIZE * len(scenes), PANEL_SIZE + 0.4), layout="constrained"
-        )
-        for k, (ax, scene, title) in enumerate(zip(axes, scenes, titles)):
-            plot_scene(ax, scene)
-            ax.set_title(f"({chr(ord('a') + k)}) {title}")
-            ax.set_xlabel(XLABEL)
-        axes[0].set_ylabel(YLABEL)
-        return fig, axes
-
-    def add_legend(axes, names: list[str]) -> None:
-        """Legend in the first panel with the named entries found in any panel"""
-        found = {}
-        for ax in axes:
-            for h, label in zip(*ax.get_legend_handles_labels()):
-                found.setdefault(label, h)
-        names = [n for n in names if n in found]
-        axes[0].legend([found[n] for n in names], names, loc="upper left")
-
-    def save(fig, name: str, suffixes: tuple[str, ...]) -> None:
-        for suffix in suffixes:
-            out = RESULTS_DIR / f"{name}{suffix}"
-            fig.savefig(out, bbox_inches="tight")
-            print(f"saved {out}")
-
-    fig, axes = scene_figure([f"seed {s}" for s in seeds])
+    fig, axes = scene_figure(scenes, [f"seed {s}" for s in seeds])
     add_legend(axes, ["start", "goal", "start-goal line"])
-    save(fig, "scenes", (".png", ".pdf"))
+    save_figure(fig, "scenes", (".png", ".pdf"))
 
     # PD baseline that ignores obstacles
     results = [run_pd(scene) for scene in scenes]
-    fig, axes = scene_figure([f"seed {s}, {outcome}" for s, (_, outcome) in zip(seeds, results)])
+    fig, axes = scene_figure(scenes, [f"seed {s}, {outcome}" for s, (_, outcome) in zip(seeds, results)])
     for ax, seed, (traj, outcome) in zip(axes, seeds, results):
         plot_trajectory(ax, traj, label="PD trajectory")
         if outcome == "collision":
-            ax.plot(
-                *traj[-1, :2].tolist(), "x", color=COLOR_COLLISION, markersize=8, markeredgewidth=2.0,
-                path_effects=[patheffects.withStroke(linewidth=4.0, foreground="white")],
-                zorder=6, label="collision",
-            )
+            mark_collision(ax, traj[-1])
         print(f"seed {seed}: {outcome} after {len(traj) - 1} steps")
     add_legend(axes, ["start", "goal", "PD trajectory", "collision"])
-    save(fig, "pd_baseline", (".png",))
+    save_figure(fig, "pd_baseline")
