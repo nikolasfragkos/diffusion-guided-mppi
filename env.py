@@ -32,6 +32,25 @@ BORDER_MARGIN = 0.2  # m, min gap between an obstacle edge and the world border
 MAX_TRIES = 100  # attempts per obstacle before restarting the scene
 MAX_SCENE_TRIES = 100  # scene restarts before giving up
 
+# Scene seed ranges, pairwise disjoint
+FIGURE_SEEDS = range(0, 5)  # figures and GIFs
+TUNE_SEEDS = range(1000, 1020)  # lambda and sigma tuning
+TEST_SEEDS = range(10_000, 10_200)  # final evaluation, never tuned on
+TRAIN_SEEDS = range(20_000, 21_000)  # training demonstrations
+SEED_RANGES = {"FIGURE_SEEDS": FIGURE_SEEDS, "TUNE_SEEDS": TUNE_SEEDS, "TEST_SEEDS": TEST_SEEDS, "TRAIN_SEEDS": TRAIN_SEEDS}
+
+
+def _check_seed_ranges() -> None:
+    names = list(SEED_RANGES)
+    for i, a in enumerate(names):
+        for b in names[i + 1 :]:
+            shared = set(SEED_RANGES[a]) & set(SEED_RANGES[b])
+            if shared:
+                raise ValueError(f"{a} and {b} overlap: seeds {min(shared)}-{max(shared)}")
+
+
+_check_seed_ranges()
+
 # PD baseline that ignores obstacles
 KP = 1.0  # 1/s^2
 KD = 2.0  # 1/s, 2*sqrt(KP) for critical damping
@@ -47,6 +66,7 @@ COLOR_START = "black"
 COLOR_GOAL = "black"
 COLOR_LINE = "#b5b5b5"  # straight start->goal line
 COLOR_COLLISION = "#d62728"
+COLOR_REFERENCE = "black"  # reference lines in result plots (expert)
 FRAME_WIDTH = 0.6  # pt, axes frame, ticks and legend box
 TICK_STEP = 2.0  # m
 XLABEL = "$x$ (m)"

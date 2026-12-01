@@ -1,1 +1,241 @@
 """Run controllers on test scenes and report success rate, cost and collisions"""
+
+import argparse
+import csv
+import math
+import time
+from functools import partial
+from typing import Any, Callable
+
+import numpy as np
+import torch
+
+from controllers import CONTROLLERS, Controller
+from cost import step_cost
+from env import RESULTS_DIR, TEST_SEEDS, TRAIN_SEEDS, TUNE_SEEDS, WORLD, Scene, make_scene, run_episode, scene_to_torch, setup_style
+from mppi import MPPIConfig
+
+Z_95 = 1.96  # standard normal quantile for a two-sided 95% interval
+EVAL_DIR = RESULTS_DIR / "eval"  # per-episode CSVs, one per run
+SUMMARY_CSV = RESULTS_DIR / "eval_summary.csv"  # one row per run
+REPLAY_DIR = RESULTS_DIR / "replay"  # GIF and last-frames PNG per replayed episode
+REPLAY_LAST = 10  # frames in the PNG strip: the last 9 control steps and the outcome
+
+
+SEED_SETS = {"test": TEST_SEEDS, "tune": TUNE_SEEDS}  # --seeds choices
+
+
+def test_scenes() -> list[Scene]:
+    """The fixed test set, one scene per seed in TEST_SEEDS"""
+    return [make_scene(s) for s in TEST_SEEDS]
+
+
+def outcome(r: dict[str, Any]) -> str:
+    return "success" if r["success"] else "collision" if r["collision"] else "timeout"
+
+
+def episode_cost(r: dict[str, Any], scene: Scene) -> float:
+    """step_cost summed over the executed path, pairing u_t with x_{t+1}"""
+    st = scene_to_torch(scene)
+    p = torch.as_tensor(r["trajectory"][1:, :2])
+    u = torch.as_tensor(r["inputs"])
+    return step_cost(p, u, st.goal, st.obstacles).sum().item()
+
+
+def evaluate(make: Callable[..., Controller], scenes: list[Scene], name: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    """One closed-loop episode per scene, each with a fresh controller seeded by the scene seed"""
+    rows = []
+    for scene in scenes:
+        controller = make(seed=scene.seed)
+        r = run_episode(controller, scene)
+        rows.append(
+            {
+                "controller": name,
+                **params,
+                "scene_seed": scene.seed,
+                "outcome": outcome(r),
+                "steps": r["steps"],
+                "cost": episode_cost(r, scene),
+                "mean_ess": r["mean_ess"],  # None if the controller reports no ESS
+                "ms_per_step": r["ms_per_step"],
+            }
+        )
+    return rows
+
+
+def wilson(k: int, n: int, z: float = Z_95) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion k / n"""
+    # Wilson 1927
+    if n == 0:
+        return math.nan, math.nan
+    p = k / n
+    denom = 1.0 + z**2 / n
+    center = (p + z**2 / (2 * n)) / denom
+    half = z * math.sqrt(p * (1.0 - p) / n + z**2 / (4 * n**2)) / denom
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+def _mean_se(x: list[float]) -> tuple[float, float]:
+    """Mean and standard error of the mean (nan when undefined)"""
+    if not x:
+        return math.nan, math.nan
+    a = np.asarray(x, dtype=float)
+    se = a.std(ddof=1) / math.sqrt(len(a)) if len(a) > 1 else math.nan
+    return float(a.mean()), float(se)
+
+
+def summarize(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Rates with a Wilson interval, cost and steps over successes, step-weighted ESS and time per step"""
+    n = len(rows)
+    counts = {o: sum(r["outcome"] == o for r in rows) for o in ("success", "collision", "timeout")}
+    ok = [r for r in rows if r["outcome"] == "success"]
+    lo, hi = wilson(counts["success"], n)
+    cost, cost_se = _mean_se([r["cost"] for r in ok])
+    steps, steps_se = _mean_se([r["steps"] for r in ok])
+    with_ess = [r for r in rows if r["mean_ess"] is not None]
+    ess_steps = sum(r["steps"] for r in with_ess)
+    total_steps = sum(r["steps"] for r in rows)
+    return {
+        "n": n,
+        "success_rate": counts["success"] / n,
+        "success_ci_low": lo,
+        "success_ci_high": hi,
+        "collision_rate": counts["collision"] / n,
+        "timeout_rate": counts["timeout"] / n,
+        "mean_cost_success": cost,
+        "se_cost_success": cost_se,
+        "mean_steps_success": steps,
+        "se_steps_success": steps_se,
+        "mean_ess": sum(r["mean_ess"] * r["steps"] for r in with_ess) / ess_steps if ess_steps else math.nan,
+        "ms_per_step": sum(r["ms_per_step"] * r["steps"] for r in rows) / total_steps,
+    }
+
+
+def format_summary(name: str, s: dict[str, float]) -> str:
+    return "\n".join(
+        [
+            f"{name}: {s['n']} episodes",
+            f"  success    {s['success_rate']:6.1%}  (95% Wilson CI {s['success_ci_low']:.1%} - {s['success_ci_high']:.1%})",
+            f"  collision  {s['collision_rate']:6.1%}",
+            f"  timeout    {s['timeout_rate']:6.1%}",
+            f"  cost       {s['mean_cost_success']:8.1f} +- {s['se_cost_success']:.1f}  (successes, mean +- SE)",
+            f"  steps      {s['mean_steps_success']:8.1f} +- {s['se_steps_success']:.1f}  (successes, mean +- SE)",
+            f"  mean ESS   {s['mean_ess']:8.1f}",
+            f"  time       {s['ms_per_step']:8.2f} ms/step",
+        ]
+    )
+
+
+def _fmt(v: Any) -> Any:
+    return round(v, 4) if isinstance(v, float) else v
+
+
+def save_run(rows: list[dict[str, Any]], run_name: str) -> dict[str, float]:
+    """Write the episodes to EVAL_DIR/<run_name>.csv and replace or append the run's row in SUMMARY_CSV"""
+    EVAL_DIR.mkdir(parents=True, exist_ok=True)
+    episodes_csv = EVAL_DIR / f"{run_name}.csv"
+    with episodes_csv.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows({k: _fmt(v) for k, v in r.items()} for r in rows)
+
+    summary = summarize(rows)
+    new_row = {"run": run_name, **{k: _fmt(v) for k, v in summary.items()}}
+    table, fields = [], list(new_row)
+    if SUMMARY_CSV.exists():
+        with SUMMARY_CSV.open(newline="") as f:
+            reader = csv.DictReader(f)
+            table = list(reader)
+            fields = list(reader.fieldnames or []) + [k for k in new_row if k not in (reader.fieldnames or [])]
+    names = [r["run"] for r in table]
+    if run_name in names:
+        table[names.index(run_name)] = new_row  # keep the run's position
+    else:
+        table.append(new_row)
+    with SUMMARY_CSV.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, restval="")
+        writer.writeheader()
+        writer.writerows(table)
+    print(f"saved {episodes_csv} and {run_name} in {SUMMARY_CSV}")
+    return summary
+
+
+def print_episode(scene: Scene, r: dict[str, Any]) -> None:
+    """Per step: speed, gap to the nearest obstacle edge and wall, the control and the ESS of the plan made at x_t"""
+    X, U = r["trajectory"], r["inputs"]
+    c, rad = scene.obstacles[:, :2], scene.obstacles[:, 2]
+    print(f"{'t':>4} {'speed':>6} {'obs gap':>8} {'wall gap':>8} {'ux':>6} {'uy':>6} {'ESS':>7}")
+    for t, x in enumerate(X):
+        p = x[:2]
+        obs_gap = float(np.min(np.linalg.norm(c - p, axis=1) - rad))  # < 0 inside an obstacle
+        wall_gap = float(min(p.min(), WORLD - p.max()))
+        line = f"{t:4d} {np.linalg.norm(x[2:]):6.2f} {obs_gap:8.3f} {wall_gap:8.3f}"
+        if t < len(U):
+            line += f" {U[t, 0]:6.2f} {U[t, 1]:6.2f} {float(r['debug'][t]['ess']):7.1f}"
+        print(line)
+    print(f"{outcome(r)} after {r['steps']} steps")
+
+
+def replay(make: Callable[..., Controller], seed: int, run_name: str) -> None:
+    """Rerun one episode exactly, print it step by step, save a GIF and a PNG of its last frames"""
+    import imageio.v3 as iio
+
+    from mppi import save_episode_gif
+
+    setup_style()
+    scene = make_scene(seed)
+    r = run_episode(make(seed=seed), scene, record=True)
+    print_episode(scene, r)
+    frames = save_episode_gif(scene, r, REPLAY_DIR / f"{run_name}_{seed}.gif")
+    png = REPLAY_DIR / f"{run_name}_{seed}_last{REPLAY_LAST}.png"
+    iio.imwrite(png, np.concatenate(frames[-REPLAY_LAST:], axis=1))
+    print(f"saved {png}")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Evaluate a controller on the test or tuning scenes")
+    parser.add_argument("--controller", choices=sorted(CONTROLLERS), default="alpha")
+    parser.add_argument("--N", type=int, default=None, help="samples per iteration, alpha only (default 256)")
+    parser.add_argument("--seeds", choices=sorted(SEED_SETS), default="test", help="scene set (default test)")
+    parser.add_argument("--n-scenes", type=int, default=None, help="first n scenes of the set (default all)")
+    parser.add_argument("--replay", type=int, default=None, metavar="SEED", help="rerun one scene seed and save a GIF")
+    args = parser.parse_args()
+    if args.N is not None and args.controller != "alpha":
+        parser.error("--N applies to alpha only")
+    n_max = len(SEED_SETS[args.seeds])
+    if args.n_scenes is None:
+        args.n_scenes = n_max
+    if not 1 <= args.n_scenes <= n_max:
+        parser.error(f"--n-scenes must be in 1-{n_max} for --seeds {args.seeds}")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    if args.controller == "alpha":
+        params = {"N": args.N if args.N is not None else MPPIConfig().N}
+        run_name = f"alpha_N{params['N']}"
+    else:
+        params, run_name = {}, args.controller
+    if args.seeds != "test":
+        run_name += f"_{args.seeds}"  # never replaces a test-set row
+    make = partial(CONTROLLERS[args.controller], **params)
+    if args.replay is not None:
+        replay(make, args.replay, run_name)
+        raise SystemExit
+
+    t0 = time.perf_counter()
+    scenes = [make_scene(s) for s in SEED_SETS[args.seeds][: args.n_scenes]]
+    rows = evaluate(make, scenes, args.controller, params)
+    wall = time.perf_counter() - t0
+    summary = save_run(rows, run_name)
+    print(format_summary(f"{run_name}, first {args.n_scenes} {args.seeds} scenes", summary))
+    print(f"wall-clock {wall:.1f} s")
+    if args.controller == "expert":
+        # Data collection: one demonstration episode per training seed, one (observation, chunk) pair per step
+        mean_steps = float(np.mean([r["steps"] for r in rows]))
+        minutes = len(TRAIN_SEEDS) * mean_steps * summary["ms_per_step"] / 6e4
+        print(
+            f"data collection estimate: {len(TRAIN_SEEDS)} episodes x {mean_steps:.1f} steps x "
+            f"{summary['ms_per_step']:.2f} ms = {minutes:.1f} min, ~{len(TRAIN_SEEDS) * mean_steps:.0f} pairs"
+        )

@@ -17,6 +17,7 @@ from env import (
     PALETTE,
     PANEL_SIZE,
     RESULTS_DIR,
+    TUNE_SEEDS,
     U_MAX,
     WORLD,
     XLABEL,
@@ -211,12 +212,10 @@ def _render_frame(
     return frame
 
 
-def make_gif(scene_seed: int, path: Path = RESULTS_DIR / "mppi_episode.gif") -> dict:
-    """Run one recorded MPPI episode and save one frame per control step as a real-time GIF"""
+def save_episode_gif(scene: Scene, r: dict, path: Path) -> list[np.ndarray]:
+    """Save a recorded episode as a real-time GIF, one frame per control step; returns the step frames and the outcome frame"""
     import imageio.v3 as iio
 
-    scene = make_scene(scene_seed)
-    r = run_episode(MPPI(MPPIConfig()), scene, record=True)
     traj = torch.as_tensor(r["trajectory"])
     frames = []
     for t, dbg in enumerate(r["debug"]):
@@ -226,15 +225,22 @@ def make_gif(scene_seed: int, path: Path = RESULTS_DIR / "mppi_episode.gif") -> 
 
     outcome = "success" if r["success"] else "collision" if r["collision"] else "timeout"
     final = _render_frame(scene, traj, f"{outcome}\nafter {r['steps']} steps", collision=r["collision"])
-    frames += [final] * round(1.0 / DT)  # hold the outcome for 1 s
+    hold = [final] * round(1.0 / DT)  # hold the outcome for 1 s
 
-    path.parent.mkdir(exist_ok=True)
-    iio.imwrite(path, np.stack(frames), duration=1e3 * DT, loop=0)  # ms per frame, 1/DT fps = real time
-    print(f"saved {path} ({len(frames)} frames, {outcome} after {r['steps']} steps)")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    iio.imwrite(path, np.stack(frames + hold), duration=1e3 * DT, loop=0)  # ms per frame, 1/DT fps = real time
+    print(f"saved {path} ({len(frames) + len(hold)} frames, {outcome} after {r['steps']} steps)")
+    return frames + [final]
+
+
+def make_gif(scene_seed: int, path: Path = RESULTS_DIR / "mppi_episode.gif") -> dict:
+    """Run one recorded MPPI episode and save it as a GIF"""
+    scene = make_scene(scene_seed)
+    r = run_episode(MPPI(MPPIConfig()), scene, record=True)
+    save_episode_gif(scene, r, path)
     return r
 
 
-TUNE_SEEDS = range(1000, 1020)  # tuning scenes; test scenes use a disjoint seed range
 SWEEP_LAMBDAS = (0.1, 1.0, 10.0, 100.0)
 SWEEP_SIGMAS = (0.5, 1.0, 2.0)
 SWEEP_NS = (64, 256, 1024)
