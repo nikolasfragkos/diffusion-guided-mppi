@@ -56,6 +56,7 @@ KP = 1.0  # 1/s^2
 KD = 2.0  # 1/s, 2*sqrt(KP) for critical damping
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
+DATA_DIR = Path(__file__).resolve().parent / "data"  # demonstration datasets
 
 # Plot style
 PALETTE = ("#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd")  # trajectory colors: blue, green, orange, purple
@@ -67,6 +68,7 @@ COLOR_GOAL = "black"
 COLOR_LINE = "#b5b5b5"  # straight start->goal line
 COLOR_COLLISION = "#d62728"
 COLOR_REFERENCE = "black"  # reference lines in result plots (expert)
+CMAP_DENSITY = "viridis"  # 2D histograms of visited positions
 FRAME_WIDTH = 0.6  # pt, axes frame, ticks and legend box
 TICK_STEP = 2.0  # m
 XLABEL = "$x$ (m)"
@@ -165,6 +167,16 @@ def make_scene(seed: int) -> Scene:
         if scene is not None:
             return scene
     raise RuntimeError(f"seed {seed}: no valid scene in {MAX_SCENE_TRIES} attempts")
+
+
+def symmetric_scene(offset: float = 0.0) -> Scene:
+    """Hand-made scene, mirror-symmetric about y = 5 when offset = 0; offset shifts the blocker in y"""
+    start, goal = np.array([1.0, 5.0]), np.array([9.0, 5.0])
+    obstacles = np.array([[5.0, 5.0 + offset, 1.0], [7.0, 8.0, 0.6], [7.0, 2.0, 0.6]])  # blocker first
+    for i, (cx, cy, r) in enumerate(obstacles):
+        if not _valid_obstacle(np.array([cx, cy]), r, list(obstacles[:i]), start, goal):
+            raise ValueError(f"symmetric_scene(offset={offset}): obstacle {i} breaks the border, clearance or gap rule")
+    return Scene(start=start, goal=goal, obstacles=obstacles, seed=-1)
 
 
 @dataclass

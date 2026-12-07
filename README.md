@@ -95,6 +95,80 @@ Saves:
 
 Runs lambda in {0.1, 1, 10} with sigma = 1 and N = 256 on the tuning scenes for MPPI seeds 0, 1 and 2, prints mean, standard deviation and range over seeds per lambda, and saves `results/mppi_lambda_seeds.csv`.
 
+### `python obs.py`
+
+The observation that the learned policies receive. `encode_obs(state, scene)` returns 18 float32 values (`OBS_DIM`, names in `OBS_NAMES`):
+
+- `px, py, vx, vy`: the state as it is, with absolute position and velocity.
+- `gx, gy`: the goal relative to the robot, g - p.
+- `o1x, o1y, o1r` to `o4x, o4y, o4r`: the `N_NEAREST = 4` obstacles nearest to the robot, each as its center relative to the robot, c - p, and its radius r. They are sorted by the distance to the obstacle's edge, ||c - p|| - r, so slot 1 is the obstacle the robot would hit first. A scene with 5 obstacles keeps the nearest 4. A scene with 3 fills slot 4 with a copy of the farthest real obstacle, so every slot always describes an obstacle that exists.
+
+- Prints the 18 values with their names for scene 0 at its start state.
+- Saves:
+  - `results/obs_check.png`: two scenes with a dashed line from the start to each encoded obstacle, labeled with its slot number(s). The centers are decoded from the observation, so the figure checks the encoding itself. Left: scene 0 (3 obstacles, slot 4 repeats slot 3). Right: the first scene with 5 obstacles whose order by edge distance differs from the order by center distance (seed 18). There, the larger obstacle with the farther center takes slot 1, and the farthest obstacle gets no slot.
+
+### `python collect_data.py --symmetric`
+
+Multimodality check of the expert, run before any demonstrations are collected. `env.symmetric_scene()` is a hand-made scene that is exactly mirror-symmetric about y = 5: start (1, 5), goal (9, 5), a blocker of radius 1 at (5, 5) and two obstacles of radius 0.6 at (7, 8) and (7, 2). `symmetric_scene(offset)` shifts the blocker by `offset` in y, and both versions are checked against the same border, clearance and gap rules as random scenes. The expert runs on this scene with seeds 0-19. `passing_side` decides whether each path passed left (+1) or right (-1) of the blocker, from the sign of (goal - start) x (p - c) at the path point closest to the blocker center c.
+
+- Prints outcome, steps and passing side per seed, the left and right counts, and the exact two-sided binomial p-value of the counts under a fair coin. With exact symmetry and Gaussian noise each side has probability 1/2. A count of 5 or fewer on one side (p < 0.05) points to an asymmetry in the code.
+- Saves:
+  - `results/expert_symmetric.png`: the 20 paths on the symmetric scene, left passes in blue and right passes in orange.
+
+### `python collect_data.py --check`
+
+Records (observation, plan) pairs from the expert on the first three training scenes (seeds 20000-20002) and checks them. A `Recorder` wraps the expert and keeps the `reset(scene)` / `act(state)` interface. At every control step it stores the observation `encode_obs(state, scene)` [18], the state [4], and the expert's full 16-step plan [16, 2] from that same state, taken before the warm-start shift. `collect_episode(scene, seed)` returns these as float32 arrays `obs` [T, 18], `act` [T, 16, 2] and `state` [T, 4], with the outcome, the number of steps and the passing side.
+
+- Prints, per episode: outcome, steps, passing side, seconds per episode, the array shapes and dtypes, and the largest |act[:, 0] - executed input|. That value is 0, because the first control of every stored plan is the control that was applied.
+- Saves:
+  - `results/demo_chunks.png`: the executed path of seed 20000 and every 8th stored plan, each rolled out from its own stored state.
+
+### `python collect_data.py`
+
+Collects the demonstration dataset. The expert runs on the first `--episodes` training scenes (default all 1000, seeds 20000-20999), with the expert's random seed equal to the scene seed, so every episode can be reproduced. Only successful episodes are kept; collisions and timeouts are counted, and their seeds are printed. The full run takes about 7.8 minutes on the reference machine. It keeps 995 of the 1000 episodes (44966 pairs, 491 passing left of the first obstacle and 504 right, 8.4 MB). The 5 dropped episodes (seeds 20048, 20091, 20093, 20361, 20443) are all collisions with the world border next to the goal, the same failure as in test scenes 10032 and 10097.
+
+Options:
+
+- `--episodes 1000`: number of training seeds, starting at 20000.
+- `--out demos.npz`: file name under `data/` (created if missing; `data/` is not tracked by git).
+
+Prints a progress line every 50 episodes (elapsed time and estimated time left), the dropped episodes by type, and a summary of the saved file.
+
+Saves `data/<out>`, written with `np.savez_compressed`. The dataset is not in the repository (`data/` and `*.npz` are ignored by git). Regenerate it with `python collect_data.py`, which replays the expert on the training seeds in about 7.8 minutes; because every episode is seeded, the file comes out identical on the same machine and PyTorch build (other hardware can differ in the last floating-point digits). M is the number of (observation, plan) pairs and E the number of kept episodes:
+
+| Key | Shape, type | Content |
+|---|---|---|
+| `obs` | [M, 18] float32 | `encode_obs(state, scene)` at each control step: p (m), v (m/s), g - p (m), then 4 x (c - p (m), r (m)) |
+| `act` | [M, 16, 2] float32 | the expert's full plan from that state, in m/s^2, taken before the warm-start shift |
+| `state` | [M, 4] float32 | the state the plan starts from: p (m), v (m/s) |
+| `episode` | [M] int32 | index of the pair's episode in the per-episode arrays (0 to E-1) |
+| `step` | [M] int32 | control step within the episode (0 to steps - 1) |
+| `scene_seed` | [E] int32 | scene seed of each kept episode |
+| `side` | [E] int32 | passing side of the first obstacle: +1 left, -1 right |
+| `steps` | [E] int32 | length of each kept episode |
+| `obs_mean`, `obs_std` | [18] float32 | mean and standard deviation of `obs` over all pairs (std floored at 1e-6) |
+| `act_scale` | scalar float32 | U_MAX = 2; actions are normalized as `act / act_scale` |
+
+Observations are normalized as `(obs - obs_mean) / obs_std`.
+
+`python collect_data.py --episodes 20 --out demos_small.npz` makes a small file (20 episodes, about 880 pairs) for quick tests of the training code.
+
+### `python collect_data.py --inspect`
+
+Looks at a saved dataset (`data/demos.npz`, or the file given with `--out`) before any training.
+
+- Prints:
+  - the number of pairs M and episodes E, and the steps per episode (mean, min, max);
+  - the left/right counts of the passing side, with the 95% range expected for a fair coin, E/2 +- 1.96 sqrt(E)/2;
+  - `obs_mean` and `obs_std` next to the observation names;
+  - the fraction of stored states closer than 0.15 m to the world border, and the largest stored speed;
+  - the fraction of normalized action values with |a / u_max| > 0.95 (overall, per axis, and at the first and last chunk positions);
+  - the mean |a| at each chunk position.
+- Saves:
+  - `results/demos_overview.png`: (a) all stored positions as a 2D histogram over the world, on a log color scale; (b) a histogram of all normalized action values a / u_max; (c) the mean |a_k| over the dataset at each chunk position k = 0..15, one line per axis.
+
+For `data/demos.npz`: 491 passes left and 504 right (fair-coin range 467-528). 1.8% of the stored states are within 0.15 m of the border, and the largest speed is 5.3 m/s. 12% of all action values are within 5% of the control limit (31% at chunk position 0, 1% at position 15). The mean |a_k| falls from 1.62 to 0.30 m/s^2 in x and from 1.18 to 0.29 m/s^2 in y between the first and the last chunk position.
+
 ### `python controllers.py`
 
 The shared controller interface and factories. `controllers.py` defines the `Controller` protocol (`reset(scene)`, `act(state) -> u`), `make_alpha(N=256, seed=0)` (Gaussian MPPI with the locked settings, only N and the seed changed), `make_expert(seed=0)` (N = 2048, 3 updates per step) and the `CONTROLLERS` dictionary that scripts use to pick a controller by name (`alpha`, `expert`).
@@ -159,6 +233,10 @@ Every file in `results/` and the command that makes it:
 | `mppi_sweep.csv`, `mppi_sweep.png` | `python mppi.py --sweep --seeds 0 1 2` |
 | `mppi_sweep_lam1.csv` | `python mppi.py --sweep --lambda 1.0 --seeds 0 1 2` |
 | `mppi_lambda_seeds.csv` | `python mppi.py --lambda-seeds` |
+| `obs_check.png` | `python obs.py` |
+| `expert_symmetric.png` | `python collect_data.py --symmetric` |
+| `demo_chunks.png` | `python collect_data.py --check` |
+| `demos_overview.png` | `python collect_data.py --inspect` (after `python collect_data.py`) |
 | `eval/alpha_N256_tune.csv` and its row in `eval_summary.csv` | `python evaluate.py --seeds tune` |
 | `eval/expert_tune.csv` and its row in `eval_summary.csv` | `python evaluate.py --controller expert --seeds tune` |
 | `eval/alpha_N<N>.csv` for N in {8, 16, 32, 64, 128, 256, 1024}, their rows in `eval_summary.csv`, `e1_alpha.csv`, `e1_samples.png`, `e1_samples.pdf` | `python experiments/e1_samples.py` |
