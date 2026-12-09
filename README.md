@@ -169,6 +169,70 @@ Looks at a saved dataset (`data/demos.npz`, or the file given with `--out`) befo
 
 For `data/demos.npz`: 491 passes left and 504 right (fair-coin range 467-528). 1.8% of the stored states are within 0.15 m of the border, and the largest speed is 5.3 m/s. 12% of all action values are within 5% of the control limit (31% at chunk position 0, 1% at position 15). The mean |a_k| falls from 1.62 to 0.30 m/s^2 in x and from 1.18 to 0.29 m/s^2 in y between the first and the last chunk position.
 
+### `python flow_policy.py --check`
+
+The core of conditional flow matching (Lipman et al. 2023) for action chunks. A chunk is a flattened 16-step plan, a vector of 32 normalized controls.
+
+- `mlp(in_dim, out_dim)`: 3 hidden layers of 256 units with SiLU, then a linear output layer (also used by the behavior-cloning baseline).
+- `time_features(tau)`: tau, sin(k pi tau) and cos(k pi tau) for k = 1..8.
+- `VelocityNet(obs_dim, act_dim)`: the velocity field v(obs, a, tau), an `mlp` applied to the concatenation of the observation, the current chunk a and the time features. `obs_dim` may be 0 for unconditional toy problems.
+- `flow_matching_loss(velocity, obs, a1)`: one loss per row. It draws noise a0 ~ N(0, I) and tau ~ U[0, 1], forms the point a_tau = (1 - tau) a0 + tau a1 on the straight line from noise to data, and returns the mean squared error between v(obs, a_tau, tau) and a1 - a0. tau = 0 is noise, tau = 1 is data.
+- `sample(velocity, obs, act_dim, n_steps=10)`: starts from a0 ~ N(0, I) and takes 10 Euler steps a <- a + v(obs, a, k/10) / 10, k = 0..9, ending at tau = 1. With `return_path=True` it returns all 11 intermediate points.
+
+The check prints:
+
+- the parameter count of `VelocityNet(18, 32)` (157216) and its output shape for a batch of 5;
+- for the exact velocity field of a dataset with a single chunk c, v(a, tau) = (c - a) / (1 - tau): the largest distance of 100 samples from c (1.2e-7, float32 rounding) and its mean loss (about 1e-13). Both are zero up to rounding, because this field is the true flow of that dataset;
+- the mean loss of the untrained network on random chunks in [-1, 1] (1.335). A zero field gives E||a1 - a0||^2 / 32 = 1/3 + 1 = 1.333.
+
+### `python flow_policy.py --toy`
+
+A 2D toy with two modes, to see what flow matching does that MSE regression cannot. The data are two equally likely Gaussians at (-2, 0) and (2, 0) with standard deviation 0.3, drawn fresh for every batch (`toy_batch`).
+
+- Trains `VelocityNet(0, 2)` (no observation) on the flow-matching loss: Adam, learning rate 1e-3, batch 512, 3000 steps, about 14 s on the reference machine. Prints the batch loss every 500 steps, then the loss of the trained network on 200000 fresh rows (1.493) next to the loss of the exact marginal velocity field of this distribution, computed in closed form by `toy_exact_velocity` (1.476). The exact field is the minimum of the loss, so the network is within about 1% of the best possible value. The loss cannot go below it because the noise and the data point of a training row are not recoverable from the point a_tau: 0.471 of the floor remains even for a single mode, and the rest comes from not knowing which mode a point will end in.
+- Trains the MSE baseline, `mlp(1, 2)` on a constant input of zeros, for 2000 steps. Its output is the data mean, about (0, 0), between the two modes, and its final loss (2.10) is the data variance per axis (2.09).
+- Draws 1000 flow samples (10 Euler steps, generator seed 0): 51.8% end left of x = 0 and 2.1% in the gap |x| < 1.
+- Saves:
+  - `results/fm_toy.png`: (a) 1000 data points and the MSE output; (b) the 1000 flow samples, colored by the side where they end, with the MSE output; (c) the x-coordinate of 100 sample paths against tau, colored by the side where each ends.
+
+### `python flow_policy.py --small`
+
+Checks the data loading and the training loop on `data/demos_small.npz` (make it first with `python collect_data.py --episodes 20 --out demos_small.npz`). Saves nothing.
+
+- `load_demos(path)`: observations z-scored with the stored `obs_mean` and `obs_std` [M, 18]; actions divided by `act_scale` and flattened row by row [M, 32] (u0x, u0y, u1x, u1y, ...).
+- `split_episodes(episode, val_frac=0.05, seed=0)`: a seeded permutation of the episode ids; the first max(1, round(0.05 E)) episodes are held out, with all of their pairs.
+- `train(model, batch_loss, data, train_idx, val_idx, epochs)`: Adam (learning rate 1e-3, batch 256) with a cosine decay of the learning rate to 0 over all steps, the training pairs reshuffled every epoch. After every epoch, the validation loss is computed in eval mode with the same noise every time. The weights of the epoch with the lowest validation loss are kept and loaded back at the end. `batch_loss(model, obs, act, gen)` returns one loss per row; flow matching passes `flow_matching_loss`.
+- Prints the split (848 training pairs from 19 episodes, 32 validation pairs from 1 episode), the mean and standard deviation of the normalized training observations (about 0 and 1), the largest normalized |act| (1.000, the control limit), a log line for epoch 1 and every 10th, and the full history. Over 20 epochs the training loss falls from 1.34 to 1.04 and the validation loss from 1.35 to 1.07, in under a second.
+
+### `python flow_policy.py`
+
+Trains the flow-matching policy `VelocityNet(18, 32)` on all demonstrations in `data/demos.npz` for 200 epochs with the defaults of `train()` (Adam, learning rate 1e-3 with cosine decay to 0, batch 256, seed 0). 50 of the 995 episodes (2306 pairs) are held out for validation. Training takes about 1.9 minutes on the reference machine (CPU).
+
+The checkpoint `checkpoints/flow.pt` is not in the repository. The training is seeded (data split, initial weights, shuffling and noise), so `python flow_policy.py` regenerates it from `data/demos.npz` in about 1.9 minutes; run `python collect_data.py` first if `data/demos.npz` is missing.
+
+- Prints the split, a log line for epoch 1 and every 10th, the best epoch (197, validation loss 0.269), the total time, and the validation loss in 10 equal tau bins (`val_loss_by_tau`: every held-out pair is evaluated with tau drawn inside each bin, with the fixed validation noise). The loss rises from 0.10 in the first bin to 0.66 in the last.
+- Saves:
+  - `checkpoints/flow.pt` (0.6 MB; `checkpoints/` is not tracked by git): the weights of the best epoch, the network config (obs_dim, act_dim, HIDDEN, N_LAYERS, N_FREQ), `obs_mean` and `obs_std`, `act_scale`, H, the held-out episode ids, the loss history, the best epoch and the training settings. It contains only tensors and plain Python values, so `torch.load` reads it with its default `weights_only=True`; `load_flow()` rebuilds the network from it.
+  - `results/fm_training.png`: (a) training and validation loss per epoch on a log axis, with the best epoch marked; (b) the validation loss per tau bin.
+
+Options:
+
+- `--plot-only`: redraw `results/fm_training.png` from `checkpoints/flow.pt` without training. Panel (b) is recomputed from the saved weights and the held-out episodes of `data/demos.npz`, and gives the same numbers.
+
+### `python flow_policy.py --check-chunks`
+
+Offline check of the trained policy against the expert, without running any episode. `load_policy(path)` builds a `FlowPolicy` from `checkpoints/flow.pt`. Its `chunks(obs, n, gen)` takes one raw observation [18], normalizes it, samples n chunks with 10 Euler steps, clips them to [-1, 1], multiplies by `act_scale` and returns [n, 16, 2] in m/s^2.
+
+- Takes 500 held-out pairs of `data/demos.npz` (from the checkpoint's 50 held-out episodes, seeded choice). For each, it rebuilds the scene, samples one chunk from the pair's observation, and rolls out both that chunk and the stored expert chunk from the stored state for 16 steps. It compares their `trajectory_cost` and whether each rollout collides (real collision check, no margin).
+- Prints:
+  - the median and 90th percentile of the cost ratio policy / expert (1.005 and 19.2), and how often the sample is cheaper (38%);
+  - the collision fraction within 16 steps: policy 24.2%, expert 0%;
+  - the mean distance between the first sampled control and the expert's first control (0.64 m/s^2).
+
+  Nearly all colliding samples hit an obstacle, not the border. They do so where the expert's own chunk passes within 0.3 m of an obstacle, which happens in about half of the held-out states because the expert follows the 0.15 m cost margin. Collisions start 3-4 steps into the chunk, once the control errors have integrated into position errors.
+- Saves:
+  - `results/fm_chunks.png`: four held-out states within 2 m of the blocker's edge, each with 20 sampled chunks (thin) and the expert's chunk (thick), rolled out from the stored state.
+
 ### `python controllers.py`
 
 The shared controller interface and factories. `controllers.py` defines the `Controller` protocol (`reset(scene)`, `act(state) -> u`), `make_alpha(N=256, seed=0)` (Gaussian MPPI with the locked settings, only N and the seed changed), `make_expert(seed=0)` (N = 2048, 3 updates per step) and the `CONTROLLERS` dictionary that scripts use to pick a controller by name (`alpha`, `expert`).
@@ -236,6 +300,9 @@ Every file in `results/` and the command that makes it:
 | `obs_check.png` | `python obs.py` |
 | `expert_symmetric.png` | `python collect_data.py --symmetric` |
 | `demo_chunks.png` | `python collect_data.py --check` |
+| `fm_toy.png` | `python flow_policy.py --toy` |
+| `fm_training.png` | `python flow_policy.py` (or `--plot-only` after it) |
+| `fm_chunks.png` | `python flow_policy.py --check-chunks` (after `python flow_policy.py`) |
 | `demos_overview.png` | `python collect_data.py --inspect` (after `python collect_data.py`) |
 | `eval/alpha_N256_tune.csv` and its row in `eval_summary.csv` | `python evaluate.py --seeds tune` |
 | `eval/expert_tune.csv` and its row in `eval_summary.csv` | `python evaluate.py --controller expert --seeds tune` |
