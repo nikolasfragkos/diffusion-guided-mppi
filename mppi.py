@@ -166,6 +166,7 @@ def run_five_scenes() -> None:
 
 GIF_SAMPLES = 64  # faint sampled trajectories per frame
 GIF_TOP = 5  # highest-weight samples drawn darker
+GIF_CHUNK_ALPHA = 0.5  # extra policy chunks, unweighted
 GIF_SIZE = 4.2  # in
 GIF_DPI = 100
 WORLD_HALF = WORLD / 2
@@ -187,9 +188,11 @@ def _render_frame(
     plot_scene(ax, scene)
     if X is not None:
         for k in range(min(GIF_SAMPLES, len(X))):
-            plot_trajectory(ax, X[k], linewidth=0.6, alpha=0.15, zorder=3)
+            plot_trajectory(ax, X[k], linewidth=0.6, alpha=0.15 if w is not None else GIF_CHUNK_ALPHA, zorder=3)
+    if w is not None:
         for k in torch.topk(w, GIF_TOP).indices.tolist():
             plot_trajectory(ax, X[k], linewidth=0.9, alpha=0.6, zorder=3.5)
+    if X_plan is not None:
         plot_trajectory(ax, X_plan, color=PALETTE[2], linewidth=2.2, zorder=5)
     plot_trajectory(ax, path_xy, color="black", linewidth=1.4, zorder=4.5)
     ax.plot(
@@ -212,16 +215,26 @@ def _render_frame(
     return frame
 
 
-def save_episode_gif(scene: Scene, r: dict, path: Path) -> list[np.ndarray]:
-    """Save a recorded episode as a real-time GIF, one frame per control step; returns the step frames and the outcome frame"""
+def save_episode_gif(scene: Scene, r: dict, path: Path, extra: list[torch.Tensor] | None = None) -> list[np.ndarray]:
+    """Save a recorded episode as a real-time GIF, one frame per control step; returns the step frames and the outcome frame
+
+    MPPI frames show the weighted samples; policy frames (no "ess" in the debug) show the executed chunk and, if given,
+    extra[t] [K, H, 2] further chunks from the same observation
+    """
     import imageio.v3 as iio
 
     traj = torch.as_tensor(r["trajectory"])
     frames = []
     for t, dbg in enumerate(r["debug"]):
         X_plan = rollout(traj[t], dbg["plan"][None])[0]  # plan executed from x_t
-        text = f"step {t}\nESS {float(dbg['ess']):.1f}\nbest cost {dbg['S'].min().item():.1f}"
-        frames.append(_render_frame(scene, traj[: t + 1], text, dbg["X"], dbg["w"], X_plan))
+        if "ess" in dbg:
+            text = f"step {t}\nESS {float(dbg['ess']):.1f}\nbest cost {dbg['S'].min().item():.1f}"
+            X, w = dbg["X"], dbg["w"]
+        else:
+            u0 = dbg["plan"][0]
+            text = f"step {t}\n$u_0$ = ({u0[0]:+.2f}, {u0[1]:+.2f}) m/s$^2$"
+            X, w = (rollout(traj[t], extra[t]) if extra is not None else None), None
+        frames.append(_render_frame(scene, traj[: t + 1], text, X, w, X_plan))
 
     outcome = "success" if r["success"] else "collision" if r["collision"] else "timeout"
     final = _render_frame(scene, traj, f"{outcome}\nafter {r['steps']} steps", collision=r["collision"])

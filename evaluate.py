@@ -13,13 +13,17 @@ import torch
 from controllers import CONTROLLERS, Controller
 from cost import step_cost
 from env import RESULTS_DIR, TEST_SEEDS, TRAIN_SEEDS, TUNE_SEEDS, WORLD, Scene, make_scene, run_episode, scene_to_torch, setup_style
+from flow_policy import FlowPolicy
 from mppi import MPPIConfig
+from obs import encode_obs
 
 Z_95 = 1.96  # standard normal quantile for a two-sided 95% interval
 EVAL_DIR = RESULTS_DIR / "eval"  # per-episode CSVs, one per run
 SUMMARY_CSV = RESULTS_DIR / "eval_summary.csv"  # one row per run
 REPLAY_DIR = RESULTS_DIR / "replay"  # GIF and last-frames PNG per replayed episode
 REPLAY_LAST = 10  # frames in the PNG strip: the last 9 control steps and the outcome
+REPLAY_CHUNKS = 16  # extra flow chunks drawn per GIF frame
+REPLAY_CHUNK_SEED = 1  # their generator, separate from the controller's
 
 
 SEED_SETS = {"test": TEST_SEEDS, "tune": TUNE_SEEDS}  # --seeds choices
@@ -32,6 +36,15 @@ def test_scenes() -> list[Scene]:
 
 def outcome(r: dict[str, Any]) -> str:
     return "success" if r["success"] else "collision" if r["collision"] else "timeout"
+
+
+def collision_hit(r: dict[str, Any], scene: Scene) -> str:
+    """Index of the obstacle whose edge the final position is inside, "wall" if it left the world, "" without a collision"""
+    if not r["collision"]:
+        return ""
+    p = r["trajectory"][-1, :2]
+    inside = np.nonzero(((scene.obstacles[:, :2] - p) ** 2).sum(axis=1) < scene.obstacles[:, 2] ** 2)[0]  # as in_collision
+    return str(int(inside[0])) if len(inside) else "wall"
 
 
 def episode_cost(r: dict[str, Any], scene: Scene) -> float:
@@ -54,6 +67,7 @@ def evaluate(make: Callable[..., Controller], scenes: list[Scene], name: str, pa
                 **params,
                 "scene_seed": scene.seed,
                 "outcome": outcome(r),
+                "hit": collision_hit(r, scene),  # obstacle index or "wall"; empty without a collision
                 "steps": r["steps"],
                 "cost": episode_cost(r, scene),
                 "mean_ess": r["mean_ess"],  # None if the controller reports no ESS
@@ -126,6 +140,20 @@ def format_summary(name: str, s: dict[str, float]) -> str:
     )
 
 
+def _hit_order(hit: str) -> tuple[int, int]:
+    return (0, 0) if hit == "wall" else (1, int(hit))
+
+
+def print_collisions(rows: list[dict[str, Any]]) -> None:
+    """Collisions grouped by hit (wall, obstacle 0, obstacle 1, ...) with the median step at which they happen"""
+    hits = [r for r in rows if r["hit"]]
+    print(f"collisions by hit: {len(hits)} of {len(rows)} episodes")
+    for h in sorted({r["hit"] for r in hits}, key=_hit_order):
+        steps = [r["steps"] for r in hits if r["hit"] == h]
+        name = "wall" if h == "wall" else f"obstacle {h}"
+        print(f"  {name:<11} {len(steps):3d}  median step {np.median(steps):g}")
+
+
 def _fmt(v: Any) -> Any:
     return round(v, 4) if isinstance(v, float) else v
 
@@ -161,19 +189,23 @@ def save_run(rows: list[dict[str, Any]], run_name: str) -> dict[str, float]:
 
 
 def print_episode(scene: Scene, r: dict[str, Any]) -> None:
-    """Per step: speed, gap to the nearest obstacle edge and wall, the control and the ESS of the plan made at x_t"""
+    """Per step: speed, gap to the nearest obstacle edge and wall, the control and, for MPPI, the ESS of the plan made at x_t"""
     X, U = r["trajectory"], r["inputs"]
     c, rad = scene.obstacles[:, :2], scene.obstacles[:, 2]
-    print(f"{'t':>4} {'speed':>6} {'obs gap':>8} {'wall gap':>8} {'ux':>6} {'uy':>6} {'ESS':>7}")
+    has_ess = "ess" in r["debug"][0]
+    print(f"{'t':>4} {'speed':>6} {'obs gap':>8} {'wall gap':>8} {'ux':>6} {'uy':>6}" + (f" {'ESS':>7}" if has_ess else ""))
     for t, x in enumerate(X):
         p = x[:2]
         obs_gap = float(np.min(np.linalg.norm(c - p, axis=1) - rad))  # < 0 inside an obstacle
         wall_gap = float(min(p.min(), WORLD - p.max()))
         line = f"{t:4d} {np.linalg.norm(x[2:]):6.2f} {obs_gap:8.3f} {wall_gap:8.3f}"
         if t < len(U):
-            line += f" {U[t, 0]:6.2f} {U[t, 1]:6.2f} {float(r['debug'][t]['ess']):7.1f}"
+            line += f" {U[t, 0]:6.2f} {U[t, 1]:6.2f}"
+            if has_ess:
+                line += f" {float(r['debug'][t]['ess']):7.1f}"
         print(line)
-    print(f"{outcome(r)} after {r['steps']} steps")
+    hit = collision_hit(r, scene)
+    print(f"{outcome(r)} after {r['steps']} steps" + (f" (hit: {'wall' if hit == 'wall' else 'obstacle ' + hit})" if hit else ""))
 
 
 def replay(make: Callable[..., Controller], seed: int, run_name: str) -> None:
@@ -184,9 +216,16 @@ def replay(make: Callable[..., Controller], seed: int, run_name: str) -> None:
 
     setup_style()
     scene = make_scene(seed)
-    r = run_episode(make(seed=seed), scene, record=True)
+    controller = make(seed=seed)
+    r = run_episode(controller, scene, record=True)
     print_episode(scene, r)
-    frames = save_episode_gif(scene, r, REPLAY_DIR / f"{run_name}_{seed}.gif")
+    extra = None
+    policy = getattr(controller, "policy", None)
+    if isinstance(policy, FlowPolicy):
+        # drawn after the episode from their own generator, so the replayed episode is unchanged
+        gen = torch.Generator().manual_seed(REPLAY_CHUNK_SEED)
+        extra = [policy.chunks(encode_obs(x, scene), REPLAY_CHUNKS, gen) for x in r["trajectory"][: r["steps"]]]
+    frames = save_episode_gif(scene, r, REPLAY_DIR / f"{run_name}_{seed}.gif", extra)
     png = REPLAY_DIR / f"{run_name}_{seed}_last{REPLAY_LAST}.png"
     iio.imwrite(png, np.concatenate(frames[-REPLAY_LAST:], axis=1))
     print(f"saved {png}")
@@ -230,6 +269,7 @@ if __name__ == "__main__":
     wall = time.perf_counter() - t0
     summary = save_run(rows, run_name)
     print(format_summary(f"{run_name}, first {args.n_scenes} {args.seeds} scenes", summary))
+    print_collisions(rows)
     print(f"wall-clock {wall:.1f} s")
     if args.controller == "expert":
         # Data collection: one demonstration episode per training seed, one (observation, chunk) pair per step

@@ -212,7 +212,7 @@ The checkpoint `checkpoints/flow.pt` is not in the repository. The training is s
 
 - Prints the split, a log line for epoch 1 and every 10th, the best epoch (197, validation loss 0.269), the total time, and the validation loss in 10 equal tau bins (`val_loss_by_tau`: every held-out pair is evaluated with tau drawn inside each bin, with the fixed validation noise). The loss rises from 0.10 in the first bin to 0.66 in the last.
 - Saves:
-  - `checkpoints/flow.pt` (0.6 MB; `checkpoints/` is not tracked by git): the weights of the best epoch, the network config (obs_dim, act_dim, HIDDEN, N_LAYERS, N_FREQ), `obs_mean` and `obs_std`, `act_scale`, H, the held-out episode ids, the loss history, the best epoch and the training settings. It contains only tensors and plain Python values, so `torch.load` reads it with its default `weights_only=True`; `load_flow()` rebuilds the network from it.
+  - `checkpoints/flow.pt` (0.6 MB; `checkpoints/` is not tracked by git): the kind (`"flow"`), the weights of the best epoch, the network config (obs_dim, act_dim, HIDDEN, N_LAYERS, N_FREQ), `obs_mean` and `obs_std`, `act_scale`, H, the held-out episode ids, the loss history, the best epoch and the training settings. It contains only tensors and plain Python values, so `torch.load` reads it with its default `weights_only=True`; `load_flow()` rebuilds the network from it. A checkpoint without a kind is read as a flow checkpoint.
   - `results/fm_training.png`: (a) training and validation loss per epoch on a log axis, with the best epoch marked; (b) the validation loss per tau bin.
 
 Options:
@@ -221,7 +221,7 @@ Options:
 
 ### `python flow_policy.py --check-chunks`
 
-Offline check of the trained policy against the expert, without running any episode. `load_policy(path)` builds a `FlowPolicy` from `checkpoints/flow.pt`. Its `chunks(obs, n, gen)` takes one raw observation [18], normalizes it, samples n chunks with 10 Euler steps, clips them to [-1, 1], multiplies by `act_scale` and returns [n, 16, 2] in m/s^2.
+Offline check of the trained policy against the expert, without running any episode. The check is `check_chunks(policy, fig_name)` and works with any policy that has `chunks()`; `python bc_mse.py --check-chunks` runs the same check on the BC baseline. `load_policy(path)` builds a `FlowPolicy` from `checkpoints/flow.pt`. Its `chunks(obs, n, gen)` takes one raw observation [18], normalizes it, samples n chunks with 10 Euler steps, clips them to [-1, 1], multiplies by `act_scale` and returns [n, 16, 2] in m/s^2.
 
 - Takes 500 held-out pairs of `data/demos.npz` (from the checkpoint's 50 held-out episodes, seeded choice). For each, it rebuilds the scene, samples one chunk from the pair's observation, and rolls out both that chunk and the stored expert chunk from the stored state for 16 steps. It compares their `trajectory_cost` and whether each rollout collides (real collision check, no margin).
 - Prints:
@@ -233,12 +233,47 @@ Offline check of the trained policy against the expert, without running any epis
 - Saves:
   - `results/fm_chunks.png`: four held-out states within 2 m of the blocker's edge, each with 20 sampled chunks (thin) and the expert's chunk (thick), rolled out from the stored state.
 
+### `python bc_mse.py`
+
+The behavior-cloning baseline: the same MLP as the flow policy without the noisy chunk and time inputs, `mlp(18, 32)` (144672 parameters), regressing the normalized expert chunk directly with the mean squared error over its 32 numbers. It is trained with the same `train()`, split, settings and seed as `python flow_policy.py` (200 epochs, best validation epoch kept), so the two are directly comparable. Training takes about 2.0 minutes on the reference machine (CPU).
+
+- Prints the split, a log line for epoch 1 and every 10th, the total time and the best epoch. The validation MSE is lowest at epoch 10 (0.086) and then rises to 0.125 while the training MSE keeps falling to 0.040: the network starts to memorize the training scenes (which side the expert took, and the noise of its plans) after about 10 epochs, and the best-epoch weights are the ones kept.
+- Saves:
+  - `checkpoints/bc_mse.pt` (0.6 MB, not in the repository): the same keys as `checkpoints/flow.pt`, with kind `"bc"` and a config without `n_freq`. `python bc_mse.py` regenerates it from `data/demos.npz` in about 2.0 minutes.
+  - `results/bc_training.png`: training and validation MSE per epoch on a log axis, with the best epoch marked.
+
+`load_bc_policy(path)` builds a `BCPolicy` from the checkpoint. Its `chunks(obs, n, gen)` has the same interface as `FlowPolicy.chunks`: it normalizes the raw observation, runs the network once, clips to [-1, 1], multiplies by `act_scale` and returns the single chunk repeated n times as [n, 16, 2] in m/s^2. `gen` is ignored, because the regressor is deterministic.
+
+### `python bc_mse.py --check-chunks`
+
+The offline check of `python flow_policy.py --check-chunks` with the BC chunk in place of a flow sample, on the same 500 held-out pairs.
+
+- Prints the cost ratio BC / expert (median 1.036, 90th percentile 19.0, BC cheaper in 20%), the collision fraction within 16 steps (BC 23.0%, expert 0%) and the mean distance between the first actions (0.56 m/s^2). The held-out MSE of BC (0.086) is lower than that of one flow sample (0.144) and equal to that of the mean of 20 flow samples (0.087): the regressor predicts the conditional mean, while the flow policy samples around it.
+- Saves:
+  - `results/bc_chunks.png`: the four held-out states of `results/fm_chunks.png`, each with the BC chunk (thin) and the expert's chunk (thick).
+
 ### `python controllers.py`
 
-The shared controller interface and factories. `controllers.py` defines the `Controller` protocol (`reset(scene)`, `act(state) -> u`), `make_alpha(N=256, seed=0)` (Gaussian MPPI with the locked settings, only N and the seed changed), `make_expert(seed=0)` (N = 2048, 3 updates per step) and the `CONTROLLERS` dictionary that scripts use to pick a controller by name (`alpha`, `expert`).
+The shared controller interface and factories. `controllers.py` defines the `Controller` protocol (`reset(scene)`, `act(state) -> u`) and the `CONTROLLERS` dictionary that scripts use to pick a controller by name:
 
-- Runs alpha (N = 256, seed 0) on scene 0 twice, each time with a fresh controller, then the expert once. Prints outcome, steps, mean ESS and milliseconds per control step for each run, and whether the two alpha trajectories are identical (they are: same scene, same seed).
+- `alpha`: `make_alpha(N=256, seed=0)`, Gaussian MPPI with the locked settings, only N and the seed changed.
+- `expert`: `make_expert(seed=0)`, the same MPPI with N = 2048 and 3 updates per step.
+- `beta`: `make_beta(seed=0)`, the flow policy of `checkpoints/flow.pt` used directly as a controller.
+- `bc`: `make_bc(seed=0)`, the BC baseline of `checkpoints/bc_mse.pt`.
+
+`beta` and `bc` are `PolicyController(policy, seed)` objects. At every control step `act(state)` encodes the observation, takes one chunk with `policy.chunks(obs, 1, gen)` and executes only its first action (the action horizon is 1: the policy plans 16 steps and replans at every step). Each controller owns a `torch.Generator` seeded with its seed, so an episode depends only on the scene and the seed. BC is deterministic, so its seed changes nothing. `get_policy(path)` loads a checkpoint as a `FlowPolicy` or `BCPolicy` according to its kind and caches it, so each file is read once per process.
+
+- Runs alpha (N = 256, seed 0) on scene 0 twice, each time with a fresh controller, then the expert once, then beta twice with seed 0, beta once with seed 1 and BC once. Prints outcome, steps, mean ESS ("-" for the policies, which have none) and milliseconds per control step for each run, and whether the two alpha and the two beta trajectories are identical (they are: same scene, same seed).
 - Saves nothing.
+
+### `python controllers.py --modes`
+
+The two passing modes of the flow policy against the average of the BC regressor, on the mirror-symmetric scene (`symmetric_scene()`, start (1, 5) at rest).
+
+- Prints the number of flow chunks (out of 50, seed 0) from the start that end above and below y = 5 (46 and 4), BC's mean a_y over its chunk (-0.18 m/s^2, almost straight ahead), the outcome and passing side of beta with seeds 0-19 (15 left, 5 right, 3 successes) and BC's outcome (collision with the blocker after 19 steps).
+- The split is uneven although the scene is symmetric because the observation is not: the two side obstacles are at the same edge distance, so the stable sort keeps them in index order, and the padding copies the last one, the lower obstacle, into the fourth slot. Swapping the two side obstacles in the scene moves the flow policy from 83% to 35% left passes (2000 chunks). BC's chunk points straight ahead because the MSE minimizer is the mean of the two modes.
+- Saves:
+  - `results/modes_symmetric.png` and `results/modes_symmetric.pdf`: (a) open loop: the 50 flow chunks rolled out from the start, colored by side, and BC's chunk as a thick black line; (b) closed loop: the 20 beta episodes colored by passing side and the BC episode in thick black, collisions marked.
 
 ### `python evaluate.py`
 
@@ -246,28 +281,32 @@ Evaluates one controller on the test scenes. Each episode uses a fresh controlle
 
 Options:
 
-- `--controller {alpha, expert}`: the controller (default `alpha`).
+- `--controller {alpha, bc, beta, expert}`: the controller (default `alpha`).
 - `--N 256`: samples per update, alpha only (default 256).
 - `--seeds {test, tune}`: the 200 test scenes or the 20 tuning scenes (default `test`).
 - `--n-scenes 200`: evaluate on the first n scenes of the set (default all).
 - `--replay SEED`: rerun the single episode on scene SEED exactly as in the evaluation, print it step by step and save it as a GIF, instead of evaluating.
 
-The run is named `alpha_N<N>` or `expert`, with the suffix `_tune` on the tuning scenes (e.g. `expert_tune`), so a tuning run never replaces a test-set result.
+The run is named `alpha_N<N>`, `expert`, `beta` or `bc`, with the suffix `_tune` on the tuning scenes (e.g. `expert_tune`), so a tuning run never replaces a test-set result.
 
-- Prints a summary: success, collision and timeout rates; a 95% Wilson interval for the success rate; mean cost and mean steps of successful episodes with their standard errors; mean ESS; milliseconds per control step (total time over total steps); and the wall-clock time. For the expert it also prints the data-collection estimate: 1000 training episodes x mean steps x milliseconds per step, in minutes, and the expected number of (observation, chunk) pairs.
+- Prints a summary: success, collision and timeout rates; a 95% Wilson interval for the success rate; mean cost and mean steps of successful episodes with their standard errors; mean ESS (nan for the policies); milliseconds per control step (total time over total steps); and the wall-clock time. It then prints the collisions grouped by hit (wall, obstacle 0, obstacle 1, ...), each with its count and the median step at which it happens. For the expert it also prints the data-collection estimate: 1000 training episodes x mean steps x milliseconds per step, in minutes, and the expected number of (observation, chunk) pairs.
 - The episode cost is the shared step cost summed over the executed path, pairing each input u_t with the state x_{t+1} it produces. Cost and steps are averaged over successful episodes only, so compare success rates first: a controller that fails on hard scenes is averaged over easier ones.
 - Saves:
-  - `results/eval/<run>.csv`: one row per episode with controller, parameters (e.g. `N`), scene seed, outcome, steps, episode cost, mean ESS (empty for controllers without ESS) and milliseconds per control step.
+  - `results/eval/<run>.csv`: one row per episode with controller, parameters (e.g. `N`), scene seed, outcome, hit, steps, episode cost, mean ESS (empty for controllers without ESS) and milliseconds per control step.
+
+The hit column says what a collision hit, read from the final position of the episode (the first state in collision, checked without the cost margin): the index of the obstacle whose edge it is inside, or `wall` if it left the world. It is empty for a success or a timeout. The index is the obstacle's row in `scene.obstacles`; obstacle 0 is always the blocker on the start-goal line, while 1-4 are the other obstacles in placement order and have no fixed meaning across scenes. CSVs written before the column existed have no hit column until the run is repeated.
   - `results/eval_summary.csv`: one row per run with the summary above. Rerunning a run replaces its own row; the rows of other runs are kept.
 
 With `--replay SEED`:
 
-- Prints one line per step: speed, distance to the nearest obstacle edge (negative inside), distance to the nearest wall, the control and the ESS of the plan made at that state.
+- Prints one line per step: speed, distance to the nearest obstacle edge (negative inside), distance to the nearest wall, the control and, for MPPI, the ESS of the plan made at that state; then the outcome and, for a collision, the hit.
 - Saves:
-  - `results/replay/<run>_<SEED>.gif`: the episode in real time, drawn like `results/mppi_episode.gif`.
+  - `results/replay/<run>_<SEED>.gif`: the episode in real time. MPPI frames are drawn like `results/mppi_episode.gif`. Policy frames show the executed chunk rolled out from the current state and a text box with the step and the chunk's first action; for beta they also show 16 more chunks sampled from the same observation. These come from a separate generator and are drawn after the episode, so the replayed episode is the same as in the evaluation.
   - `results/replay/<run>_<SEED>_last10.png`: the last 9 control steps and the outcome frame side by side.
 
 The expert collides in test scenes 10032 and 10097 because it approaches the wall faster than it can brake within its 1.6 s horizon; failed expert episodes are dropped from the demonstrations.
+
+Used directly as controllers, both policies fail on most test scenes: beta succeeds in 13.5% and BC in 23.0%, against 100% for alpha and 99% for the expert. Nearly all failures are collisions with an obstacle around steps 14-21, at about 3.6 m/s; about half are with the blocker and half with another obstacle, and only BC hits the wall (4 times). Both policies do as badly on training scenes, so this is not a test-set effect: small action errors move the state away from the expert's states, where the policy is worse (the compounding error of Ross et al. 2011). The replays of scenes 10002 and 10000 show the two failure types. In 10002 beta takes the expert's route but descends too slowly and reaches the blocker too high; from step 8 every sampled chunk collides, while the expert could still plan around it until step 13. In 10000 both policies take a route through obstacle 3 that the expert drops after two steps; beta's sampled chunks collide from step 2. In both cases the colliding chunks are visible many steps before the impact, which is what the MPPI cost can filter.
 
 ### `python experiments/e1_samples.py`
 
@@ -303,6 +342,9 @@ Every file in `results/` and the command that makes it:
 | `fm_toy.png` | `python flow_policy.py --toy` |
 | `fm_training.png` | `python flow_policy.py` (or `--plot-only` after it) |
 | `fm_chunks.png` | `python flow_policy.py --check-chunks` (after `python flow_policy.py`) |
+| `bc_training.png` | `python bc_mse.py` |
+| `bc_chunks.png` | `python bc_mse.py --check-chunks` (after `python bc_mse.py`) |
+| `modes_symmetric.png`, `modes_symmetric.pdf` | `python controllers.py --modes` (after `python flow_policy.py` and `python bc_mse.py`) |
 | `demos_overview.png` | `python collect_data.py --inspect` (after `python collect_data.py`) |
 | `eval/alpha_N256_tune.csv` and its row in `eval_summary.csv` | `python evaluate.py --seeds tune` |
 | `eval/expert_tune.csv` and its row in `eval_summary.csv` | `python evaluate.py --controller expert --seeds tune` |
@@ -313,6 +355,10 @@ Every file in `results/` and the command that makes it:
 | `replay/expert_10097.gif`, `replay/expert_10097_last10.png` | `python evaluate.py --controller expert --replay 10097` |
 | `replay/alpha_N256_10032.gif`, `replay/alpha_N256_10032_last10.png` | `python evaluate.py --replay 10032` |
 | `replay/alpha_N256_10097.gif`, `replay/alpha_N256_10097_last10.png` | `python evaluate.py --replay 10097` |
+| `eval/beta.csv` and its row in `eval_summary.csv` | `python evaluate.py --controller beta` |
+| `eval/bc.csv` and its row in `eval_summary.csv` | `python evaluate.py --controller bc` |
+| `replay/<run>_10002.gif`, `replay/<run>_10002_last10.png` for run in {beta, bc, expert} | `python evaluate.py --controller <run> --replay 10002` |
+| `replay/<run>_10000.gif`, `replay/<run>_10000_last10.png` for run in {beta, bc, expert} | `python evaluate.py --controller <run> --replay 10000` |
 
 ## References
 

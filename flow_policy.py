@@ -271,21 +271,31 @@ def run_small() -> None:
         print(f"{e:5d}  {tr:.4f}  {va:.4f}{'  <- best' if e == best_epoch else ''}")
 
 
+CHECKPOINT_KINDS = ("flow", "bc")
+
+
 def save_checkpoint(
     path: Path,
-    model: VelocityNet,
+    kind: str,
+    model: nn.Module,
     data: dict[str, Any],
     history: dict[str, list[float]],
     best_epoch: int,
     val_episodes: torch.Tensor,
     settings: dict[str, Any],
 ) -> None:
-    """Weights, network config, normalization, H, held-out episodes, history and settings; tensors and plain values only"""
+    """Kind, weights, network config, normalization, H, held-out episodes, history and settings; tensors and plain values only"""
+    if kind not in CHECKPOINT_KINDS:
+        raise ValueError(f"kind must be one of {CHECKPOINT_KINDS}, got {kind!r}")
+    config = {"obs_dim": data["obs"].shape[1], "act_dim": data["act"].shape[1], "hidden": HIDDEN, "n_layers": N_LAYERS}
+    if kind == "flow":
+        config["n_freq"] = N_FREQ
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
+            "kind": kind,
             "state_dict": model.state_dict(),
-            "config": {"obs_dim": model.obs_dim, "act_dim": model.act_dim, "hidden": HIDDEN, "n_layers": N_LAYERS, "n_freq": N_FREQ},
+            "config": config,
             "obs_mean": data["obs_mean"].clone(),
             "obs_std": data["obs_std"].clone(),
             "act_scale": float(data["act_scale"]),
@@ -303,6 +313,9 @@ def save_checkpoint(
 def load_flow(path: Path = FLOW_CHECKPOINT) -> tuple[VelocityNet, dict[str, Any]]:
     """VelocityNet with the saved weights (eval mode) and the checkpoint dict"""
     ck = torch.load(path)  # weights_only=True by default
+    kind = ck.get("kind", "flow")  # checkpoints saved before "kind" existed are flow checkpoints
+    if kind != "flow":
+        raise ValueError(f"{path}: a {kind!r} checkpoint, not a flow checkpoint")
     cfg = ck["config"]
     if (cfg["hidden"], cfg["n_layers"], cfg["n_freq"]) != (HIDDEN, N_LAYERS, N_FREQ):
         raise ValueError(f"{path}: network config {cfg} differs from HIDDEN, N_LAYERS, N_FREQ in flow_policy.py")
@@ -398,7 +411,7 @@ def run_full() -> None:
 
     settings = {"data": DEMOS.name, "epochs": EPOCHS, "batch_size": BATCH_SIZE, "lr": LR, "seed": 0,
                 "val_frac": VAL_FRAC, "val_seed": VAL_SEED, "train_seconds": round(seconds, 1)}
-    save_checkpoint(FLOW_CHECKPOINT, model, data, history, best_epoch, val_episodes, settings)
+    save_checkpoint(FLOW_CHECKPOINT, "flow", model, data, history, best_epoch, val_episodes, settings)
     ck = torch.load(FLOW_CHECKPOINT)
     print(f"reloaded with torch.load (weights_only=True): keys {sorted(ck)}")
 
@@ -418,9 +431,8 @@ def run_plot_only() -> None:
     plot_training(ck["history"], ck["best_epoch"], by_tau)
 
 
-def check_chunks() -> None:
-    """Offline check on held-out pairs: one sampled chunk against the expert's, by cost and collisions; saves results/fm_chunks.png"""
-    policy = load_policy()
+def check_chunks(policy: Any, fig_name: str, label: str = "sampled chunk") -> None:
+    """Offline check on held-out pairs: one chunk of policy.chunks against the expert's, by cost and collisions; saves results/<fig_name>.png"""
     d = np.load(DEMOS)
     held_out = np.nonzero(np.isin(d["episode"], policy.info["val_episodes"].numpy()))[0]
     rng = np.random.default_rng(CHECK_SEED)
@@ -464,7 +476,7 @@ def check_chunks() -> None:
         plot_scene(ax, scene)
         X = rollout(x0, policy.chunks(d["obs"][i], FIG_SAMPLES, gen))
         for k in range(FIG_SAMPLES):
-            plot_trajectory(ax, X[k], color=PALETTE[0], linewidth=0.7, alpha=0.7, label="sampled chunk")
+            plot_trajectory(ax, X[k], color=PALETTE[0], linewidth=0.7, alpha=0.7, label=label)
         plot_trajectory(ax, rollout(x0, torch.as_tensor(d["act"][i])[None])[0], color=PALETTE[2], linewidth=2.2,
                         zorder=5, label="expert chunk")
         ax.set_title(f"scene {scene.seed}, step {d['step'][i]}")
@@ -473,9 +485,9 @@ def check_chunks() -> None:
     for ax in axes[:, 0]:
         ax.set_ylabel(YLABEL)
     handles, labels = axes[0, 0].get_legend_handles_labels()
-    keep = {lab: h for h, lab in zip(handles, labels) if lab in ("sampled chunk", "expert chunk")}
+    keep = {lab: h for h, lab in zip(handles, labels) if lab in (label, "expert chunk")}
     axes[0, 0].legend(keep.values(), keep.keys(), loc="upper left")
-    save_figure(fig, "fm_chunks")
+    save_figure(fig, fig_name)
 
 
 def toy_batch(n: int, gen: torch.Generator | None = None) -> torch.Tensor:
@@ -593,6 +605,6 @@ if __name__ == "__main__":
     elif args.plot_only:
         run_plot_only()
     elif args.check_chunks:
-        check_chunks()
+        check_chunks(load_policy(), "fm_chunks")
     else:
         run_full()
