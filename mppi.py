@@ -180,18 +180,31 @@ def _render_frame(
     w: torch.Tensor | None = None,
     X_plan: torch.Tensor | None = None,
     collision: bool = False,
+    n_policy: int | None = None,
 ) -> np.ndarray:
-    """Draw one GIF frame and return it as an [height, width, 3] uint8 array"""
+    """Draw one GIF frame and return it as an [height, width, 3] uint8 array
+
+    With n_policy (guided MPPI) the first n_policy samples are policy samples, drawn in PALETTE[1], the rest Gaussian
+    """
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(GIF_SIZE, GIF_SIZE), dpi=GIF_DPI, layout="constrained")
     plot_scene(ax, scene)
-    if X is not None:
-        for k in range(min(GIF_SAMPLES, len(X))):
-            plot_trajectory(ax, X[k], linewidth=0.6, alpha=0.15 if w is not None else GIF_CHUNK_ALPHA, zorder=3)
-    if w is not None:
-        for k in torch.topk(w, GIF_TOP).indices.tolist():
-            plot_trajectory(ax, X[k], linewidth=0.9, alpha=0.6, zorder=3.5)
+    if n_policy is not None:
+        for lo, hi, color in ((0, n_policy, PALETTE[1]), (n_policy, len(X), COLOR_TRAJ)):
+            if hi == lo:
+                continue
+            for k in range(lo, min(lo + GIF_SAMPLES, hi)):
+                plot_trajectory(ax, X[k], color=color, linewidth=0.6, alpha=0.15, zorder=3)
+            for k in torch.topk(w[lo:hi], min(GIF_TOP, hi - lo)).indices.tolist():  # heaviest of this group
+                plot_trajectory(ax, X[lo + k], color=color, linewidth=0.9, alpha=0.6, zorder=3.5)
+    else:
+        if X is not None:
+            for k in range(min(GIF_SAMPLES, len(X))):
+                plot_trajectory(ax, X[k], linewidth=0.6, alpha=0.15 if w is not None else GIF_CHUNK_ALPHA, zorder=3)
+        if w is not None:
+            for k in torch.topk(w, GIF_TOP).indices.tolist():
+                plot_trajectory(ax, X[k], linewidth=0.9, alpha=0.6, zorder=3.5)
     if X_plan is not None:
         plot_trajectory(ax, X_plan, color=PALETTE[2], linewidth=2.2, zorder=5)
     plot_trajectory(ax, path_xy, color="black", linewidth=1.4, zorder=4.5)
@@ -218,8 +231,9 @@ def _render_frame(
 def save_episode_gif(scene: Scene, r: dict, path: Path, extra: list[torch.Tensor] | None = None) -> list[np.ndarray]:
     """Save a recorded episode as a real-time GIF, one frame per control step; returns the step frames and the outcome frame
 
-    MPPI frames show the weighted samples; policy frames (no "ess" in the debug) show the executed chunk and, if given,
-    extra[t] [K, H, 2] further chunks from the same observation
+    MPPI frames show the weighted samples (guided MPPI: policy and Gaussian samples in two colors, plus the policy
+    weight share); policy frames (no "ess" in the debug) show the executed chunk and, if given, extra[t] [K, H, 2]
+    further chunks from the same observation
     """
     import imageio.v3 as iio
 
@@ -227,14 +241,17 @@ def save_episode_gif(scene: Scene, r: dict, path: Path, extra: list[torch.Tensor
     frames = []
     for t, dbg in enumerate(r["debug"]):
         X_plan = rollout(traj[t], dbg["plan"][None])[0]  # plan executed from x_t
+        n_policy = int(dbg["n_policy"]) if "n_policy" in dbg else None
         if "ess" in dbg:
             text = f"step {t}\nESS {float(dbg['ess']):.1f}\nbest cost {dbg['S'].min().item():.1f}"
+            if n_policy is not None:
+                text += f"\npolicy weight {float(dbg['w_policy']):.2f}"
             X, w = dbg["X"], dbg["w"]
         else:
             u0 = dbg["plan"][0]
             text = f"step {t}\n$u_0$ = ({u0[0]:+.2f}, {u0[1]:+.2f}) m/s$^2$"
             X, w = (rollout(traj[t], extra[t]) if extra is not None else None), None
-        frames.append(_render_frame(scene, traj[: t + 1], text, X, w, X_plan))
+        frames.append(_render_frame(scene, traj[: t + 1], text, X, w, X_plan, n_policy=n_policy))
 
     outcome = "success" if r["success"] else "collision" if r["collision"] else "timeout"
     final = _render_frame(scene, traj, f"{outcome}\nafter {r['steps']} steps", collision=r["collision"])

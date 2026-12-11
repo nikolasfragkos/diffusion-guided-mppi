@@ -15,6 +15,7 @@ from env import (
     FIGURE_SEEDS,
     PALETTE,
     PANEL_SIZE,
+    U_MAX,
     XLABEL,
     YLABEL,
     Scene,
@@ -28,10 +29,12 @@ from env import (
     setup_style,
     symmetric_scene,
 )
+from cost import trajectory_cost
 from flow_policy import FLOW_CHECKPOINT, FlowPolicy, load_policy
 from mppi import EXPERT_CONFIG, MPPI, MPPIConfig
 from obs import encode_obs
 
+POLICY_FRACTION = 0.5  # gamma: share of the N rollouts sampled from the flow policy
 MODES_CHUNKS = 50  # --modes, panel (a): flow chunks from the start observation
 MODES_SEED = 0  # --modes, panel (a): their generator
 MODES_RUNS = 20  # --modes, panel (b): beta seeds 0..MODES_RUNS-1
@@ -98,11 +101,80 @@ def make_bc(seed: int = 0) -> PolicyController:
     return PolicyController(get_policy(BC_CHECKPOINT), seed=seed)
 
 
+class GuidedMPPI(MPPI):
+    """MPPI whose first n_policy samples are flow-policy chunks and the other N - n_policy Gaussian perturbations"""
+
+    def __init__(self, cfg: MPPIConfig, policy: FlowPolicy, n_policy: int, device: torch.device | str = "cpu") -> None:
+        if not 0 <= n_policy <= cfg.N:
+            raise ValueError(f"n_policy must be in [0, {cfg.N}], got {n_policy}")
+        super().__init__(cfg, device)
+        self.policy = policy
+        self.n_policy = n_policy
+        self.raw_scene: Scene | None = None
+        self._reset_sums()
+
+    def _reset_sums(self) -> None:
+        self._n_updates = 0
+        self._sum_w_policy = 0.0
+        self._sum_best_policy = 0.0
+
+    def reset(self, scene: Scene) -> None:
+        super().reset(scene)
+        self.raw_scene = scene  # encode_obs needs the Scene, MPPI keeps only tensors
+        self._reset_sums()
+
+    @property
+    def mean_w_policy(self) -> float | None:
+        """Mean total weight of the policy samples over this episode's updates"""
+        return self._sum_w_policy / self._n_updates if self._n_updates else None
+
+    @property
+    def mean_best_policy(self) -> float | None:
+        """Share of this episode's updates whose cheapest sample came from the policy"""
+        return self._sum_best_policy / self._n_updates if self._n_updates else None
+
+    def _improve(self, x: torch.Tensor) -> None:
+        cfg, st, K = self.cfg, self.scene, self.n_policy
+        G = cfg.N - K
+        parts = []
+        if K > 0:
+            obs = encode_obs(x.cpu().numpy(), self.raw_scene)
+            parts.append(self.policy.chunks(obs, K, self.gen).to(self.device))  # [K, H, 2], already within U_MAX
+        eps = cfg.sigma * torch.randn(G, cfg.H, 2, generator=self.gen, device=self.device)
+        parts.append((self.U + eps).clamp(-U_MAX, U_MAX))
+        V = torch.cat(parts) if len(parts) > 1 else parts[0]  # [N, H, 2], policy samples first
+        # From here on identical to MPPI._improve
+        eps = V - self.U
+        X = rollout(x, V)
+        S = trajectory_cost(X, V, st.goal, st.obstacles)
+        # Plain exp(-S / lambda) weights: the base distribution is the sampling mixture itself
+        # (Williams et al. 2018, eqs. 14-15 and Sec. III-D2)
+        w = torch.softmax(-(S - S.min()) / cfg.lam, dim=0)
+        self.U = self.U + (w[:, None, None] * eps).sum(dim=0)  # equals sum_k w_k V_k since sum_k w_k = 1
+        ess = 1.0 / (w**2).sum()
+
+        w_policy = w[:K].sum()
+        best_policy = torch.tensor(float(int(torch.argmin(S)) < K))
+        self.debug = {
+            "X": X, "S": S, "w": w, "ess": ess,
+            "n_policy": torch.tensor(K), "w_policy": w_policy, "best_policy": best_policy,
+        }
+        self._n_updates += 1
+        self._sum_w_policy += float(w_policy)
+        self._sum_best_policy += float(best_policy)
+
+
+def make_gamma(N: int = 256, seed: int = 0, frac: float = POLICY_FRACTION) -> GuidedMPPI:
+    """MPPI with round(frac * N) of its N rollouts from the flow policy (checkpoints/flow.pt), the rest Gaussian"""
+    return GuidedMPPI(MPPIConfig(N=N, seed=seed), get_policy(FLOW_CHECKPOINT), round(frac * N))
+
+
 CONTROLLERS: dict[str, Callable[..., Controller]] = {
     "alpha": make_alpha,
     "expert": make_expert,
     "beta": make_beta,
     "bc": make_bc,
+    "gamma": make_gamma,
 }
 
 
@@ -110,6 +182,11 @@ def _summary(name: str, r: dict[str, Any]) -> str:
     outcome = "success" if r["success"] else "collision" if r["collision"] else "timeout"
     ess = "-" if r["mean_ess"] is None else f"{r['mean_ess']:.1f}"
     return f"{name:<9} {outcome:<9} steps {r['steps']:3d}  mean ESS {ess:>7}  {r['ms_per_step']:5.1f} ms/step"
+
+
+def _guided_summary(name: str, c: GuidedMPPI, r: dict[str, Any]) -> str:
+    """_summary plus the episode means of the policy samples' total weight and of best-sample-from-policy"""
+    return f"{_summary(name, r)}  w_policy {c.mean_w_policy:.3f}  best_policy {c.mean_best_policy:.3f}"
 
 
 def plot_modes() -> None:
@@ -203,6 +280,24 @@ def run_checks() -> None:
     print(_summary("beta s1", run_episode(CONTROLLERS["beta"](seed=1), scene)))
 
     print(_summary("bc", run_episode(CONTROLLERS["bc"](seed=0), scene)))
+
+    runs = []
+    for i in range(2):
+        c = CONTROLLERS["gamma"](N=256, seed=0)
+        runs.append(run_episode(c, scene))
+        print(_guided_summary(f"gamma #{i + 1}", c, runs[-1]))
+    same = np.array_equal(runs[0]["trajectory"], runs[1]["trajectory"])
+    print(f"identical trajectories: {same}")
+    c = CONTROLLERS["gamma"](N=256, seed=1)
+    print(_guided_summary("gamma s1", c, run_episode(c, scene)))
+
+    c = GuidedMPPI(MPPIConfig(N=256, seed=0), get_policy(FLOW_CHECKPOINT), n_policy=0)
+    r_k0 = run_episode(c, scene)
+    r_alpha = run_episode(CONTROLLERS["alpha"](N=256, seed=0), scene)
+    print(_guided_summary("gamma K=0", c, r_k0))
+    print(_summary("alpha", r_alpha))
+    same = np.array_equal(r_k0["trajectory"], r_alpha["trajectory"])
+    print(f"n_policy = 0 identical to alpha: {same}")
 
 
 if __name__ == "__main__":

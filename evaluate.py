@@ -10,7 +10,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
-from controllers import CONTROLLERS, Controller
+from controllers import CONTROLLERS, Controller, PolicyController
 from cost import step_cost
 from env import RESULTS_DIR, TEST_SEEDS, TRAIN_SEEDS, TUNE_SEEDS, WORLD, Scene, make_scene, run_episode, scene_to_torch, setup_style
 from flow_policy import FlowPolicy
@@ -27,6 +27,7 @@ REPLAY_CHUNK_SEED = 1  # their generator, separate from the controller's
 
 
 SEED_SETS = {"test": TEST_SEEDS, "tune": TUNE_SEEDS}  # --seeds choices
+N_CONTROLLERS = ("alpha", "gamma")  # controllers that take --N
 
 
 def test_scenes() -> list[Scene]:
@@ -71,6 +72,7 @@ def evaluate(make: Callable[..., Controller], scenes: list[Scene], name: str, pa
                 "steps": r["steps"],
                 "cost": episode_cost(r, scene),
                 "mean_ess": r["mean_ess"],  # None if the controller reports no ESS
+                "w_policy": getattr(controller, "mean_w_policy", None),  # guided MPPI only, else empty
                 "ms_per_step": r["ms_per_step"],
             }
         )
@@ -189,11 +191,17 @@ def save_run(rows: list[dict[str, Any]], run_name: str) -> dict[str, float]:
 
 
 def print_episode(scene: Scene, r: dict[str, Any]) -> None:
-    """Per step: speed, gap to the nearest obstacle edge and wall, the control and, for MPPI, the ESS of the plan made at x_t"""
+    """Per step: speed, gaps to the nearest obstacle edge and wall, the control and, for MPPI, the ESS (and for guided
+    MPPI the policy samples' total weight) of the plan made at x_t
+    """
     X, U = r["trajectory"], r["inputs"]
     c, rad = scene.obstacles[:, :2], scene.obstacles[:, 2]
     has_ess = "ess" in r["debug"][0]
-    print(f"{'t':>4} {'speed':>6} {'obs gap':>8} {'wall gap':>8} {'ux':>6} {'uy':>6}" + (f" {'ESS':>7}" if has_ess else ""))
+    has_wp = "w_policy" in r["debug"][0]
+    print(
+        f"{'t':>4} {'speed':>6} {'obs gap':>8} {'wall gap':>8} {'ux':>6} {'uy':>6}"
+        + (f" {'ESS':>7}" if has_ess else "") + (f" {'w_policy':>8}" if has_wp else "")
+    )
     for t, x in enumerate(X):
         p = x[:2]
         obs_gap = float(np.min(np.linalg.norm(c - p, axis=1) - rad))  # < 0 inside an obstacle
@@ -203,6 +211,8 @@ def print_episode(scene: Scene, r: dict[str, Any]) -> None:
             line += f" {U[t, 0]:6.2f} {U[t, 1]:6.2f}"
             if has_ess:
                 line += f" {float(r['debug'][t]['ess']):7.1f}"
+            if has_wp:
+                line += f" {float(r['debug'][t]['w_policy']):8.3f}"
         print(line)
     hit = collision_hit(r, scene)
     print(f"{outcome(r)} after {r['steps']} steps" + (f" (hit: {'wall' if hit == 'wall' else 'obstacle ' + hit})" if hit else ""))
@@ -220,8 +230,9 @@ def replay(make: Callable[..., Controller], seed: int, run_name: str) -> None:
     r = run_episode(controller, scene, record=True)
     print_episode(scene, r)
     extra = None
-    policy = getattr(controller, "policy", None)
-    if isinstance(policy, FlowPolicy):
+    # beta only: guided MPPI also holds a FlowPolicy but its frames show its own samples
+    if isinstance(controller, PolicyController) and isinstance(controller.policy, FlowPolicy):
+        policy = controller.policy
         # drawn after the episode from their own generator, so the replayed episode is unchanged
         gen = torch.Generator().manual_seed(REPLAY_CHUNK_SEED)
         extra = [policy.chunks(encode_obs(x, scene), REPLAY_CHUNKS, gen) for x in r["trajectory"][: r["steps"]]]
@@ -234,13 +245,13 @@ def replay(make: Callable[..., Controller], seed: int, run_name: str) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate a controller on the test or tuning scenes")
     parser.add_argument("--controller", choices=sorted(CONTROLLERS), default="alpha")
-    parser.add_argument("--N", type=int, default=None, help="samples per iteration, alpha only (default 256)")
+    parser.add_argument("--N", type=int, default=None, help="samples per iteration, alpha and gamma only (default 256)")
     parser.add_argument("--seeds", choices=sorted(SEED_SETS), default="test", help="scene set (default test)")
     parser.add_argument("--n-scenes", type=int, default=None, help="first n scenes of the set (default all)")
     parser.add_argument("--replay", type=int, default=None, metavar="SEED", help="rerun one scene seed and save a GIF")
     args = parser.parse_args()
-    if args.N is not None and args.controller != "alpha":
-        parser.error("--N applies to alpha only")
+    if args.N is not None and args.controller not in N_CONTROLLERS:
+        parser.error(f"--N applies to {' and '.join(N_CONTROLLERS)} only")
     n_max = len(SEED_SETS[args.seeds])
     if args.n_scenes is None:
         args.n_scenes = n_max
@@ -251,9 +262,9 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
-    if args.controller == "alpha":
+    if args.controller in N_CONTROLLERS:
         params = {"N": args.N if args.N is not None else MPPIConfig().N}
-        run_name = f"alpha_N{params['N']}"
+        run_name = f"{args.controller}_N{params['N']}"
     else:
         params, run_name = {}, args.controller
     if args.seeds != "test":
@@ -270,6 +281,9 @@ if __name__ == "__main__":
     summary = save_run(rows, run_name)
     print(format_summary(f"{run_name}, first {args.n_scenes} {args.seeds} scenes", summary))
     print_collisions(rows)
+    w_policy = [r["w_policy"] for r in rows if r["w_policy"] is not None]
+    if w_policy:
+        print(f"mean w_policy {np.mean(w_policy):.3f} (mean over {len(w_policy)} episodes)")
     print(f"wall-clock {wall:.1f} s")
     if args.controller == "expert":
         # Data collection: one demonstration episode per training seed, one (observation, chunk) pair per step

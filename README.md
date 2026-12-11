@@ -8,6 +8,7 @@ The project compares:
 - **Expert MPPI**: the same controller with many more samples and several iterations per step. It generates the demonstrations.
 - **Behavior cloning (MSE)**: a network that regresses the expert's control sequence directly.
 - **Flow-matching policy**: a generative policy whose samples are used directly or as the MPPI proposal.
+- **Guided MPPI**: MPPI that draws half of its samples from the flow policy and half from the Gaussian around the previous plan.
 
 All controllers share one environment, one step cost and one interface (`reset(scene)`, `act(state) -> u`), so the comparison is fair.
 
@@ -260,10 +261,21 @@ The shared controller interface and factories. `controllers.py` defines the `Con
 - `expert`: `make_expert(seed=0)`, the same MPPI with N = 2048 and 3 updates per step.
 - `beta`: `make_beta(seed=0)`, the flow policy of `checkpoints/flow.pt` used directly as a controller.
 - `bc`: `make_bc(seed=0)`, the BC baseline of `checkpoints/bc_mse.pt`.
+- `gamma`: `make_gamma(N=256, seed=0, frac=POLICY_FRACTION)`, guided MPPI with K = round(frac * N) of its N samples from the flow policy.
 
 `beta` and `bc` are `PolicyController(policy, seed)` objects. At every control step `act(state)` encodes the observation, takes one chunk with `policy.chunks(obs, 1, gen)` and executes only its first action (the action horizon is 1: the policy plans 16 steps and replans at every step). Each controller owns a `torch.Generator` seeded with its seed, so an episode depends only on the scene and the seed. BC is deterministic, so its seed changes nothing. `get_policy(path)` loads a checkpoint as a `FlowPolicy` or `BCPolicy` according to its kind and caches it, so each file is read once per process.
 
-- Runs alpha (N = 256, seed 0) on scene 0 twice, each time with a fresh controller, then the expert once, then beta twice with seed 0, beta once with seed 1 and BC once. Prints outcome, steps, mean ESS ("-" for the policies, which have none) and milliseconds per control step for each run, and whether the two alpha and the two beta trajectories are identical (they are: same scene, same seed).
+`gamma` is a `GuidedMPPI(cfg, policy, n_policy)`, a subclass of the MPPI controller that changes only where the samples of one update come from. With `POLICY_FRACTION = 0.5` and N = 256, each update uses:
+
+- K = N/2 = 128 policy chunks, `policy.chunks(obs, K, gen)` from the current observation, drawn with the controller's own generator;
+- N - K = 128 Gaussian samples around the previous (warm-started) plan U, clamped to the control limits, exactly as in alpha.
+
+The rest of the update is alpha's, unchanged: each sample's cost S_k, weights w_k proportional to exp(-S_k / lambda), and U <- U + sum_k w_k (V_k - U), which equals the weighted average sum_k w_k V_k of the sampled sequences. The weights need no density of the flow policy, because the base distribution of the update is taken to be the sampling mixture itself (Williams et al. 2018, Sec. III-D2). A policy chunk that hits an obstacle pays the collision penalty and gets practically zero weight, so the cost filters the policy's mistakes. Besides MPPI's `X`, `S`, `w` and `ess`, the debug of each update holds `n_policy` (K), `w_policy` (the total weight of the K policy samples) and `best_policy` (1 if the cheapest sample is a policy sample); the properties `mean_w_policy` and `mean_best_policy` give their means over the episode. With `n_policy = 0` no policy call is made and the Gaussian draw is the same as alpha's, so the controller reproduces alpha bit for bit. Guided MPPI runs on the CPU, like the flow policy.
+
+`POLICY_FRACTION = 0.5` was checked on the tuning scenes with `python experiments/e1_samples.py --split`: 0.25 and 0.5 tie on successes (57 of 60), 0.25 is cheaper by less than one standard error, and 0.5 was kept.
+
+- Runs alpha (N = 256, seed 0) on scene 0 twice, each time with a fresh controller, then the expert once, then beta twice with seed 0, beta once with seed 1 and BC once. Then gamma (N = 256) twice with seed 0 and once with seed 1, and guided MPPI with `n_policy = 0` against alpha (N = 256, seed 0). Prints outcome, steps, mean ESS ("-" for the policies, which have none) and milliseconds per control step for each run, for gamma also the episode means of `w_policy` and `best_policy`, and whether the repeated alpha, beta and gamma trajectories are identical (they are: same scene, same seed) and whether the `n_policy = 0` run is identical to alpha (it is).
+- On scene 0, gamma succeeds in 32 steps with seeds 0 and 1 (alpha: 53, the expert: 32); the policy samples carry 98% of the weight and the cheapest sample is a policy sample at every step.
 - Saves nothing.
 
 ### `python controllers.py --modes`
@@ -281,48 +293,56 @@ Evaluates one controller on the test scenes. Each episode uses a fresh controlle
 
 Options:
 
-- `--controller {alpha, bc, beta, expert}`: the controller (default `alpha`).
-- `--N 256`: samples per update, alpha only (default 256).
+- `--controller {alpha, bc, beta, expert, gamma}`: the controller (default `alpha`).
+- `--N 256`: samples per update, alpha and gamma only (default 256); an error for the other controllers.
 - `--seeds {test, tune}`: the 200 test scenes or the 20 tuning scenes (default `test`).
 - `--n-scenes 200`: evaluate on the first n scenes of the set (default all).
 - `--replay SEED`: rerun the single episode on scene SEED exactly as in the evaluation, print it step by step and save it as a GIF, instead of evaluating.
 
-The run is named `alpha_N<N>`, `expert`, `beta` or `bc`, with the suffix `_tune` on the tuning scenes (e.g. `expert_tune`), so a tuning run never replaces a test-set result.
+The run is named `alpha_N<N>`, `gamma_N<N>`, `expert`, `beta` or `bc`, with the suffix `_tune` on the tuning scenes (e.g. `expert_tune`), so a tuning run never replaces a test-set result.
 
-- Prints a summary: success, collision and timeout rates; a 95% Wilson interval for the success rate; mean cost and mean steps of successful episodes with their standard errors; mean ESS (nan for the policies); milliseconds per control step (total time over total steps); and the wall-clock time. It then prints the collisions grouped by hit (wall, obstacle 0, obstacle 1, ...), each with its count and the median step at which it happens. For the expert it also prints the data-collection estimate: 1000 training episodes x mean steps x milliseconds per step, in minutes, and the expected number of (observation, chunk) pairs.
+- Prints a summary: success, collision and timeout rates; a 95% Wilson interval for the success rate; mean cost and mean steps of successful episodes with their standard errors; mean ESS (nan for the policies); milliseconds per control step (total time over total steps); and the wall-clock time. It then prints the collisions grouped by hit (wall, obstacle 0, obstacle 1, ...), each with its count and the median step at which it happens, and, for gamma, the mean of `w_policy` over the episodes. For the expert it also prints the data-collection estimate: 1000 training episodes x mean steps x milliseconds per step, in minutes, and the expected number of (observation, chunk) pairs.
 - The episode cost is the shared step cost summed over the executed path, pairing each input u_t with the state x_{t+1} it produces. Cost and steps are averaged over successful episodes only, so compare success rates first: a controller that fails on hard scenes is averaged over easier ones.
 - Saves:
-  - `results/eval/<run>.csv`: one row per episode with controller, parameters (e.g. `N`), scene seed, outcome, hit, steps, episode cost, mean ESS (empty for controllers without ESS) and milliseconds per control step.
+  - `results/eval/<run>.csv`: one row per episode with controller, parameters (e.g. `N`), scene seed, outcome, hit, steps, episode cost, mean ESS (empty for controllers without ESS), `w_policy` (gamma only: the mean over the episode's updates of the policy samples' total weight; empty for the other controllers) and milliseconds per control step. The summary row has no `w_policy`.
 
 The hit column says what a collision hit, read from the final position of the episode (the first state in collision, checked without the cost margin): the index of the obstacle whose edge it is inside, or `wall` if it left the world. It is empty for a success or a timeout. The index is the obstacle's row in `scene.obstacles`; obstacle 0 is always the blocker on the start-goal line, while 1-4 are the other obstacles in placement order and have no fixed meaning across scenes. CSVs written before the column existed have no hit column until the run is repeated.
   - `results/eval_summary.csv`: one row per run with the summary above. Rerunning a run replaces its own row; the rows of other runs are kept.
 
 With `--replay SEED`:
 
-- Prints one line per step: speed, distance to the nearest obstacle edge (negative inside), distance to the nearest wall, the control and, for MPPI, the ESS of the plan made at that state; then the outcome and, for a collision, the hit.
+- Prints one line per step: speed, distance to the nearest obstacle edge (negative inside), distance to the nearest wall, the control and, for MPPI, the ESS of the plan made at that state (for gamma also `w_policy`); then the outcome and, for a collision, the hit.
 - Saves:
-  - `results/replay/<run>_<SEED>.gif`: the episode in real time. MPPI frames are drawn like `results/mppi_episode.gif`. Policy frames show the executed chunk rolled out from the current state and a text box with the step and the chunk's first action; for beta they also show 16 more chunks sampled from the same observation. These come from a separate generator and are drawn after the episode, so the replayed episode is the same as in the evaluation.
+  - `results/replay/<run>_<SEED>.gif`: the episode in real time. MPPI frames are drawn like `results/mppi_episode.gif`. Gamma frames draw the policy samples in green and the Gaussian samples in blue, up to 64 of each with the five heaviest of each group darker, and the text box adds the step's policy weight share. Policy frames show the executed chunk rolled out from the current state and a text box with the step and the chunk's first action; for beta they also show 16 more chunks sampled from the same observation (not for gamma, whose frames show its own samples). These come from a separate generator and are drawn after the episode, so the replayed episode is the same as in the evaluation.
   - `results/replay/<run>_<SEED>_last10.png`: the last 9 control steps and the outcome frame side by side.
 
 The expert collides in test scenes 10032 and 10097 because it approaches the wall faster than it can brake within its 1.6 s horizon; failed expert episodes are dropped from the demonstrations.
 
 Used directly as controllers, both policies fail on most test scenes: beta succeeds in 13.5% and BC in 23.0%, against 100% for alpha and 99% for the expert. Nearly all failures are collisions with an obstacle around steps 14-21, at about 3.6 m/s; about half are with the blocker and half with another obstacle, and only BC hits the wall (4 times). Both policies do as badly on training scenes, so this is not a test-set effect: small action errors move the state away from the expert's states, where the policy is worse (the compounding error of Ross et al. 2011). The replays of scenes 10002 and 10000 show the two failure types. In 10002 beta takes the expert's route but descends too slowly and reaches the blocker too high; from step 8 every sampled chunk collides, while the expert could still plan around it until step 13. In 10000 both policies take a route through obstacle 3 that the expert drops after two steps; beta's sampled chunks collide from step 2. In both cases the colliding chunks are visible many steps before the impact, which is what the MPPI cost can filter.
 
+Gamma (N = 256) succeeds on all 200 test scenes with a mean cost of 1182.6 +- 18.7, against 1260.3 for alpha and 1164.9 for the expert, in 44.8 steps on average (alpha 46.6, expert 44.7), at about 7 ms per control step. Its mean ESS is 72 (alpha 31) and the policy samples carry 87% of the weight on average: the policy proposes the route and the Gaussian samples refine it or take over when every chunk is bad. It succeeds on 10002 and 10000, the two scenes of the beta replays, because the colliding chunks get no weight. With N = 8 it can still crash where alpha does not: in 10011 the expert-like chunks build up speed (3.6 m/s at the impact, against at most 2.4 m/s for alpha) until, from step 20, none of the 8 samples is collision-free.
+
 ### `python experiments/e1_samples.py`
 
-Experiment E1: how success, cost and time per control step depend on the number of samples N. Runs alpha with N in {8, 16, 32, 64, 128, 256, 1024} on all 200 test scenes, through the same code as `evaluate.py` (about 2 minutes on the reference machine).
+Experiment E1: how success, cost and time per control step depend on the number of samples N. Runs alpha and gamma with N in {8, 16, 32, 64, 128, 256, 1024} on all 200 test scenes, through the same code as `evaluate.py` (about 2 minutes for alpha and 6 minutes for gamma on the reference machine).
 
-- Prints a table per N: success, collision and timeout rates, mean cost and steps of successful episodes with standard errors, mean ESS, ESS / N and milliseconds per control step.
+- Prints a table per controller and N: success, collision and timeout rates, mean cost and steps of successful episodes with standard errors, mean ESS, ESS / N, milliseconds per control step and, for gamma, the mean `w_policy`.
+- Prints the paired table: for each N, on the scenes both controllers solve, the mean cost difference with its standard error and the share of those scenes where the first controller is cheaper, for gamma - alpha, gamma - expert and alpha - expert. A negative difference means the first controller is cheaper. Because both costs come from the same scene, the scene-to-scene spread cancels and the paired standard error is much smaller than that of each mean cost.
 - Saves:
-  - `results/eval/alpha_N<N>.csv` and the matching rows of `results/eval_summary.csv`, as `evaluate.py` does.
-  - `results/e1_alpha.csv`: the seven summaries, one row per N.
-  - `results/e1_samples.png` and `results/e1_samples.pdf`: (a) success rate with 95% Wilson intervals, (b) mean cost of successful episodes with standard errors, (c) milliseconds per control step on a log axis, all against N on a log2 axis. If `results/eval_summary.csv` has an `expert` row, the expert is drawn as a dashed horizontal line in all three panels.
+  - `results/eval/<controller>_N<N>.csv` and the matching rows of `results/eval_summary.csv`, as `evaluate.py` does.
+  - `results/e1_alpha.csv` and `results/e1_gamma.csv`: the seven summaries of each controller, one row per N; the gamma file also has the mean `w_policy` (mean over episodes).
+  - `results/e1_paired.csv`: the paired table, one row per N.
+  - `results/e1_samples.png` and `results/e1_samples.pdf`: (a) success rate with 95% Wilson intervals, (b) mean cost of successful episodes with standard errors, (c) milliseconds per control step on a log axis, all against N on a log2 axis, with alpha in blue and gamma in orange. The expert (from the `expert` row of `results/eval_summary.csv`) is a dashed horizontal line in all three panels and beta (the `beta` row) a dotted line in panels (a) and (c), labeled "policy alone"; beta has no N and its cost over 13.5% successes is not comparable, so it is not in panel (b). One legend below the panels.
 
 Options:
 
-- `--plot-only`: skip the runs and redraw the table and the figure from `results/e1_alpha.csv` and `results/eval_summary.csv`.
+- `--controllers alpha gamma`: the controllers to run (default both); the others are read from their `results/e1_*.csv`.
+- `--plot-only`: run nothing and redraw the tables and the figure from the CSV files.
+- `--split`: instead of E1, choose the share of policy samples for gamma on the 20 tuning scenes. Runs alpha and gamma with fractions 0.25, 0.5, 0.75 and 1.0 at N in {8, 32, 256} (about 1 minute), prints one table (N, controller, fraction, successes, collisions, mean cost +- SE, mean ESS, mean `w_policy` weighted by steps, milliseconds per step), sums the successes per fraction over the three N, picks the most successes with ties going to the lowest mean cost, and prints the pick next to `POLICY_FRACTION`. Saves `results/e1_split.csv` and nothing in `results/eval/`. With fraction 1.0 there is no Gaussian sample left, the plan no longer refines itself, and gamma collides in 9 of 20 scenes at N = 8.
 
-Run `python evaluate.py --controller expert` first so that the figure includes the expert line.
+Run `python evaluate.py --controller expert` and `python evaluate.py --controller beta` first so that the figure includes the expert and beta lines.
+
+Results: gamma is cheaper than alpha at every N (paired difference -154 at N = 8, -78 +- 7 at 256, -56 +- 4 at 1024, cheaper on 83-96% of the scenes) and matches the expert from N = 256 (+11.8 +- 8.0 at 256, -3.4 +- 5.4 at 1024). Its success rate equals alpha's from N = 32 on but is lower at N = 8 (90.5% against 96.0%). Each policy sample costs a 10-step Euler integration, so at equal N gamma is 2.6-4.7 times slower per step; at an equal time budget below about 3 ms per step alpha is as good or better, and gamma pays off above about 4 ms (N >= 128), where it reaches costs that alpha does not reach with N = 1024.
 
 ### Files in `results/`
 
@@ -359,6 +379,13 @@ Every file in `results/` and the command that makes it:
 | `eval/bc.csv` and its row in `eval_summary.csv` | `python evaluate.py --controller bc` |
 | `replay/<run>_10002.gif`, `replay/<run>_10002_last10.png` for run in {beta, bc, expert} | `python evaluate.py --controller <run> --replay 10002` |
 | `replay/<run>_10000.gif`, `replay/<run>_10000_last10.png` for run in {beta, bc, expert} | `python evaluate.py --controller <run> --replay 10000` |
+| `e1_split.csv` | `python experiments/e1_samples.py --split` |
+| `eval/gamma_N<N>.csv` for N in {8, 16, 32, 64, 128, 256, 1024}, their rows in `eval_summary.csv`, `e1_gamma.csv`, `e1_paired.csv`, `e1_samples.png`, `e1_samples.pdf` with the gamma series and the beta line | `python experiments/e1_samples.py --controllers gamma` (after the alpha, expert and beta runs) |
+| `eval/gamma_N256.csv` and its row in `eval_summary.csv` alone | `python evaluate.py --controller gamma --N 256` |
+| `replay/gamma_N256_10002.gif`, `replay/gamma_N256_10002_last10.png` | `python evaluate.py --controller gamma --N 256 --replay 10002` |
+| `replay/gamma_N256_10000.gif`, `replay/gamma_N256_10000_last10.png` | `python evaluate.py --controller gamma --N 256 --replay 10000` |
+| `replay/gamma_N8_10011.gif`, `replay/gamma_N8_10011_last10.png` | `python evaluate.py --controller gamma --N 8 --replay 10011` |
+| `replay/alpha_N8_10011.gif`, `replay/alpha_N8_10011_last10.png` | `python evaluate.py --N 8 --replay 10011` |
 
 ## References
 
