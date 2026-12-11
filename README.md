@@ -57,6 +57,29 @@ Environment, dynamics and the obstacle-blind PD baseline.
   - `results/scenes.png` and `results/scenes.pdf`: the scenes of seeds 0-4 (start, goal, obstacles, straight start-goal line).
   - `results/pd_baseline.png`: the same scenes with the PD trajectory and its collision point.
 
+Scene generators for distribution shift (used by E2):
+
+- `make_scene(seed, n_obs=(3, 5), r_range=(0.5, 1.2))`: the obstacle count is drawn from `n_obs` (both ends included) and every radius from `r_range`. With the defaults every random draw is the same call in the same order as before, so `make_scene(seed)` returns exactly the scenes of the earlier sessions (checked on the 1200 test and training scenes, and by the regression check below). Other ranges often need a scene restart, which continues the same generator, so the same seed then usually has a different start and goal: with 8 obstacles or radii 1.2-1.8 m only about 16% of the test seeds keep the nominal start and goal.
+- `rotate_scene(scene)`: the scene rotated by 90 degrees counter-clockwise about the world centre, (x, y) -> (10 - y, x) for start, goal and obstacle centres; radii, obstacle order and seed unchanged. The control problem is the same (isotropic cost, a square world and a control box that maps onto itself), but the observation is in world coordinates, so the goal is now above the start instead of to its right.
+
+### `python env.py --ood`
+
+The four E2 scene conditions (`OOD_CONDITIONS`): `nominal` (`make_scene(seed)`), `many` (`n_obs=(8, 8)`), `large` (`r_range=(1.2, 1.8)`) and `rotated` (`rotate_scene(make_scene(seed))`). About 33 s.
+
+- Prints a regression check: for the first stored state of each of the 995 episodes in `data/demos.npz`, `encode_obs(state, make_scene(scene_seed))` against the stored observation (largest difference 0.0).
+- For the 200 test seeds under each condition, prints the range of obstacle counts and radii, the mean start and goal, and the share of scenes whose initial observation (robot at rest at the start) has at least one of its 18 numbers outside the min-max range of the 44966 training observations, with the features most often outside:
+
+| Condition | Obstacles | Radius (m) | Out of range | Most often |
+|---|---|---|---|---|
+| nominal | 3-5 | 0.50-1.20 | 3.0% | gy, o1r (edge effects of 1e-4 m on radii) |
+| many | 8 | 0.50-1.20 | 4.0% | gy |
+| large | 3-5 | 1.20-1.80 | 100% | o1r-o4r |
+| rotated | 3-5 | 0.50-1.20 | 96.5% | gy 90.5%, gx 35.5% |
+
+  The share is a per-feature test only: it misses new combinations of in-range features, cannot see the obstacles beyond the 4 nearest (so `many` looks in range), checks only the first observation, and does not say whether the policy fails.
+- Saves:
+  - `results/e2_scenes.png` and `results/e2_scenes.pdf`: test seed 10000 under the four conditions.
+
 ### `python cost.py`
 
 Shared trajectory cost and a timing benchmark.
@@ -344,6 +367,33 @@ Run `python evaluate.py --controller expert` and `python evaluate.py --controlle
 
 Results: gamma is cheaper than alpha at every N (paired difference -154 at N = 8, -78 +- 7 at 256, -56 +- 4 at 1024, cheaper on 83-96% of the scenes) and matches the expert from N = 256 (+11.8 +- 8.0 at 256, -3.4 +- 5.4 at 1024). Its success rate equals alpha's from N = 32 on but is lower at N = 8 (90.5% against 96.0%). Each policy sample costs a 10-step Euler integration, so at equal N gamma is 2.6-4.7 times slower per step; at an equal time budget below about 3 ms per step alpha is as good or better, and gamma pays off above about 4 ms (N >= 128), where it reaches costs that alpha does not reach with N = 1024.
 
+### `python experiments/e2_ood.py`
+
+Experiment E2: the controllers under distribution shift of the scenes. Runs alpha and gamma with N = 64 (`E2_N`), beta and the expert on the 200 test seeds under the conditions `many`, `large` and `rotated` (see `python env.py --ood`), through `evaluate()`, so each scene gets a fresh controller seeded by the scene seed (about 9 minutes, most of it the expert). The nominal condition is read from the test-set runs `results/eval/alpha_N64.csv`, `gamma_N64.csv`, `beta.csv` and `expert.csv` and is never rerun; nothing is written to `results/eval/` or `results/eval_summary.csv`.
+
+- Prints per condition (nominal first) and controller: success rate with its 95% Wilson interval, collision and timeout rates, mean cost of successes +- SE, mean steps, mean ESS, milliseconds per step and, for gamma, the mean `w_policy`; per condition the paired cost difference gamma - alpha on the scenes both solve (mean +- SE and the share where gamma is cheaper) and the collisions grouped by hit. The old `results/eval/expert.csv` has no hit column, so the nominal expert collisions are not grouped.
+- Saves:
+  - `results/e2/<condition>_<controller>.csv`: one row per episode, with the columns of `results/eval/`.
+  - `results/e2_ood.csv`: one row per condition and controller with the summary, `mean_w_policy` and, on the gamma rows, the paired columns `n_paired`, `diff_ga`, `se_ga`, `cheaper_ga`.
+  - `results/e2_ood.png` and `results/e2_ood.pdf`: (a) success rate per condition, one bar per controller with Wilson intervals (alpha blue, beta purple, gamma orange, expert white with a black edge); (b) the paired cost difference gamma - alpha per condition +- SE, with a line at 0 (below: gamma cheaper); (c) gamma's mean `w_policy` per condition, with a dashed line at the policy share of the samples, 0.5.
+
+Options:
+
+- `--conditions many large rotated` and `--controllers alpha gamma beta expert`: what to run (default all). The report and the figure always cover every CSV on disk, so `results/e2_ood.csv` stays complete.
+- `--plot-only`: run nothing; print the report and redraw the figure from the CSV files.
+- `--gifs`: instead of the experiment, replays into `results/e2/replay/` (GIF and last-10-frames PNG, as `python evaluate.py --replay`): for each condition, the first test seed where beta collided and gamma succeeded (`<condition>_beta_<seed>`, `<condition>_gamma_<seed>`); for rotated, gamma's first timeout (`rotated_gamma_<seed>`), with its distance to the goal and speed at the last step, the step from which it stays within 0.6 m of the goal, and over its last 50 steps the mean `w_policy`, the range of S.min(), the mean gap median(S) - S.min() and the mean ESS; then alpha (N = 64) on the same scene (`rotated_alpha_<seed>`).
+
+Results (success, cost of successes):
+
+| Condition | alpha | gamma | beta | expert | gamma - alpha (paired) | gamma cheaper | gamma w_policy |
+|---|---|---|---|---|---|---|---|
+| nominal | 100%, 1332.2 | 100%, 1218.9 | 13.5%, 2244.4 | 99.0%, 1164.9 | -113.3 +- 15.6 | 93.0% | 0.845 |
+| many | 100%, 1711.3 | 98.0%, 1625.8 | 5.5%, 3338.9 | 98.5%, 1444.9 | -71.3 +- 32.5 | 80.1% | 0.709 |
+| large | 100%, 1587.9 | 100%, 1459.1 | 1.5%, 6436.2 | 99.5%, 1374.6 | -128.8 +- 11.1 | 87.5% | 0.728 |
+| rotated | 100%, 1352.5 | 96.5%, 1263.7 | 3.0%, 2195.6 | 99.0%, 1173.7 | -81.5 +- 13.3 | 77.2% | 0.578 |
+
+The policy alone collapses under every shift, while gamma loses at most 3.5 points of success and stays cheaper than alpha under every condition. The weight of the policy samples falls as the scenes move away from the training data (to 0.58 when rotated, close to their 0.5 share of the samples), so the Gaussian half carries more of the update; this is why gamma degrades gradually. Gamma's failures: on many 3 collisions with an obstacle and 1 with the wall; on rotated 4 wall collisions late in the episode, 1 obstacle collision and 2 timeouts. The replays (`--gifs`) show gamma succeeding on seed 10000 under all three conditions where beta collides after 13 (many), 29 (large) and 12 (rotated) steps. In gamma's rotated timeout (seed 10032) the robot stops 0.343 m from the goal, just outside the 0.3 m success radius, from step 44 on: the policy chunks there propose to hold still, they take 95% of the weight, and their cost differences near the goal (about 0.5-0.9) are below lambda = 1, so the update averages about 30 nearly equal "hold still" chunks. Alpha succeeds on the same scene in 54 steps.
+
 ### Files in `results/`
 
 Every file in `results/` and the command that makes it:
@@ -386,6 +436,10 @@ Every file in `results/` and the command that makes it:
 | `replay/gamma_N256_10000.gif`, `replay/gamma_N256_10000_last10.png` | `python evaluate.py --controller gamma --N 256 --replay 10000` |
 | `replay/gamma_N8_10011.gif`, `replay/gamma_N8_10011_last10.png` | `python evaluate.py --controller gamma --N 8 --replay 10011` |
 | `replay/alpha_N8_10011.gif`, `replay/alpha_N8_10011_last10.png` | `python evaluate.py --N 8 --replay 10011` |
+| `e2_scenes.png`, `e2_scenes.pdf` | `python env.py --ood` (needs `data/demos.npz`) |
+| `e2/<condition>_<controller>.csv` for condition in {many, large, rotated} and controller in {alpha, gamma, beta, expert}, `e2_ood.csv`, `e2_ood.png`, `e2_ood.pdf` | `python experiments/e2_ood.py` (after the test-set runs alpha_N64, gamma_N64, beta and expert) |
+| `e2_ood.csv`, `e2_ood.png`, `e2_ood.pdf` from the CSVs on disk | `python experiments/e2_ood.py --plot-only` |
+| `e2/replay/<condition>_beta_10000.gif`, `e2/replay/<condition>_gamma_10000.gif` and their `_last10.png` for condition in {many, large, rotated}; `e2/replay/rotated_gamma_10032.gif`, `e2/replay/rotated_alpha_10032.gif` and their `_last10.png` | `python experiments/e2_ood.py --gifs` (after `python experiments/e2_ood.py`) |
 
 ## References
 

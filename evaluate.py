@@ -5,6 +5,7 @@ import csv
 import math
 import time
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -218,14 +219,19 @@ def print_episode(scene: Scene, r: dict[str, Any]) -> None:
     print(f"{outcome(r)} after {r['steps']} steps" + (f" (hit: {'wall' if hit == 'wall' else 'obstacle ' + hit})" if hit else ""))
 
 
-def replay(make: Callable[..., Controller], seed: int, run_name: str) -> None:
-    """Rerun one episode exactly, print it step by step, save a GIF and a PNG of its last frames"""
+def replay(
+    make: Callable[..., Controller], seed: int, run_name: str, scene: Scene | None = None, out_dir: Path = REPLAY_DIR
+) -> dict[str, Any]:
+    """Rerun one episode exactly, print it step by step, save a GIF and a PNG of its last frames; returns the recorded episode
+
+    scene replaces make_scene(seed) when given (e.g. an E2 condition); the controller is still seeded with seed
+    """
     import imageio.v3 as iio
 
     from mppi import save_episode_gif
 
     setup_style()
-    scene = make_scene(seed)
+    scene = make_scene(seed) if scene is None else scene
     controller = make(seed=seed)
     r = run_episode(controller, scene, record=True)
     print_episode(scene, r)
@@ -236,10 +242,11 @@ def replay(make: Callable[..., Controller], seed: int, run_name: str) -> None:
         # drawn after the episode from their own generator, so the replayed episode is unchanged
         gen = torch.Generator().manual_seed(REPLAY_CHUNK_SEED)
         extra = [policy.chunks(encode_obs(x, scene), REPLAY_CHUNKS, gen) for x in r["trajectory"][: r["steps"]]]
-    frames = save_episode_gif(scene, r, REPLAY_DIR / f"{run_name}_{seed}.gif", extra)
-    png = REPLAY_DIR / f"{run_name}_{seed}_last{REPLAY_LAST}.png"
+    frames = save_episode_gif(scene, r, out_dir / f"{run_name}_{seed}.gif", extra)
+    png = out_dir / f"{run_name}_{seed}_last{REPLAY_LAST}.png"
     iio.imwrite(png, np.concatenate(frames[-REPLAY_LAST:], axis=1))
     print(f"saved {png}")
+    return r
 
 
 def parse_args() -> argparse.Namespace:

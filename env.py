@@ -1,5 +1,6 @@
 """2D double-integrator environment with circular obstacles"""
 
+import argparse
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -134,20 +135,25 @@ def _valid_obstacle(
     return all(np.linalg.norm(center - o[:2]) - r - o[2] >= MIN_GAP for o in placed)
 
 
-def _sample_scene(rng: np.random.Generator, seed: int) -> Scene | None:
-    """One attempt at a full scene, or None if an obstacle can't be placed"""
+def _sample_scene(
+    rng: np.random.Generator,
+    seed: int,
+    n_obs: tuple[int, int] = (N_OBS_MIN, N_OBS_MAX),
+    r_range: tuple[float, float] = (R_MIN, R_MAX),
+) -> Scene | None:
+    """One attempt at a full scene, or None if an obstacle can't be placed; n_obs includes both ends"""
     start = np.array([rng.uniform(0.5, 1.5), rng.uniform(1.0, 9.0)])
     goal = np.array([rng.uniform(8.5, 9.5), rng.uniform(1.0, 9.0)])
 
     seg = goal - start
     normal = np.array([-seg[1], seg[0]]) / np.linalg.norm(seg)
 
-    n_obs = int(rng.integers(N_OBS_MIN, N_OBS_MAX + 1))
+    count = int(rng.integers(n_obs[0], n_obs[1] + 1))
     placed: list[np.ndarray] = []
-    for i in range(n_obs):
+    for i in range(count):
         t_range, max_offset = (BLOCK_T, BLOCK_OFFSET) if i == 0 else (OBS_T, OBS_OFFSET)
         for _ in range(MAX_TRIES):
-            r = rng.uniform(R_MIN, R_MAX)
+            r = rng.uniform(*r_range)
             t = rng.uniform(*t_range)
             center = start + t * seg + rng.uniform(-max_offset, max_offset) * normal
             if _valid_obstacle(center, r, placed, start, goal):
@@ -159,14 +165,26 @@ def _sample_scene(rng: np.random.Generator, seed: int) -> Scene | None:
     return Scene(start=start, goal=goal, obstacles=np.array(placed), seed=seed)
 
 
-def make_scene(seed: int) -> Scene:
-    """Sample a scene that depends only on its seed, restarting from the same generator if needed"""
+def make_scene(
+    seed: int, n_obs: tuple[int, int] = (N_OBS_MIN, N_OBS_MAX), r_range: tuple[float, float] = (R_MIN, R_MAX)
+) -> Scene:
+    """Sample a scene that depends only on its seed (and the count and radius ranges), restarting from the same generator if needed"""
     rng = np.random.default_rng(seed)
     for _ in range(MAX_SCENE_TRIES):
-        scene = _sample_scene(rng, seed)
+        scene = _sample_scene(rng, seed, n_obs, r_range)
         if scene is not None:
             return scene
     raise RuntimeError(f"seed {seed}: no valid scene in {MAX_SCENE_TRIES} attempts")
+
+
+def rotate_scene(scene: Scene) -> Scene:
+    """The scene rotated 90 degrees counter-clockwise about the world centre, (x, y) -> (WORLD - y, x); radii and seed kept"""
+
+    def rot(xy: np.ndarray) -> np.ndarray:
+        return np.stack([WORLD - xy[..., 1], xy[..., 0]], axis=-1)
+
+    obstacles = np.column_stack([rot(scene.obstacles[:, :2]), scene.obstacles[:, 2]])
+    return Scene(start=rot(scene.start), goal=rot(scene.goal), obstacles=obstacles, seed=scene.seed)
 
 
 def symmetric_scene(offset: float = 0.0) -> Scene:
@@ -390,7 +408,62 @@ def save_figure(fig, name: str, suffixes: tuple[str, ...] = (".png",)) -> None:
         print(f"saved {out}")
 
 
+OOD_CONDITIONS = {  # E2 scene conditions: name -> scene for a seed
+    "nominal": lambda seed: make_scene(seed),
+    "many": lambda seed: make_scene(seed, n_obs=(8, 8)),
+    "large": lambda seed: make_scene(seed, r_range=(1.2, 1.8)),
+    "rotated": lambda seed: rotate_scene(make_scene(seed)),
+}
+OOD_FIGURE_SEED = TEST_SEEDS[0]
+OOD_TOP = 4  # most often out-of-range features printed per condition
+
+
+def ood_report(demos: Path = DATA_DIR / "demos.npz") -> None:
+    """Regression check of the scenes against the demonstrations, then E2 conditions on the test seeds against the training range"""
+    from obs import OBS_NAMES, encode_obs  # imported here: obs imports this module
+
+    d = np.load(demos)
+    first = np.flatnonzero(d["step"] == 0)  # first stored pair of every episode
+    max_diff = max(
+        np.abs(encode_obs(d["state"][i], make_scene(int(d["scene_seed"][d["episode"][i]]))) - d["obs"][i]).max()
+        for i in first
+    )
+    print(f"regression: {len(first)} episodes of {demos.name}, max |encode_obs - stored obs| at step 0: {max_diff:.2e}")
+
+    lo, hi = d["obs"].min(axis=0), d["obs"].max(axis=0)  # training range per feature, all pairs
+    print(f"training range from {len(d['obs'])} observations; initial observation at rest at the start")
+    for name, make in OOD_CONDITIONS.items():
+        scenes = [make(s) for s in TEST_SEEDS]
+        counts = [len(sc.obstacles) for sc in scenes]
+        radii = np.concatenate([sc.obstacles[:, 2] for sc in scenes])
+        start = np.mean([sc.start for sc in scenes], axis=0)
+        goal = np.mean([sc.goal for sc in scenes], axis=0)
+        obs = np.stack([encode_obs(np.array([*sc.start, 0.0, 0.0], dtype=np.float32), sc) for sc in scenes])
+        out = (obs < lo) | (obs > hi)  # [scenes, 18]
+        share = out.any(axis=1).mean()
+        per_feature = out.mean(axis=0)
+        top = [k for k in np.argsort(-per_feature, kind="stable")[:OOD_TOP] if per_feature[k] > 0]
+        top_text = ", ".join(f"{OBS_NAMES[k]} {per_feature[k]:.1%}" for k in top) or "-"
+        print(
+            f"{name:<8} obstacles {min(counts)}-{max(counts)}  radius {radii.min():.2f}-{radii.max():.2f} m  "
+            f"mean start ({start[0]:.2f}, {start[1]:.2f})  mean goal ({goal[0]:.2f}, {goal[1]:.2f})  "
+            f"out of range {share:6.1%}  most often: {top_text}"
+        )
+
+    setup_style()
+    fig, axes = scene_figure([make(OOD_FIGURE_SEED) for make in OOD_CONDITIONS.values()], list(OOD_CONDITIONS))
+    add_legend(axes, ["start", "goal", "start-goal line"])
+    save_figure(fig, "e2_scenes", (".png", ".pdf"))
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Environment checks, scene figures and the E2 scene conditions")
+    parser.add_argument("--ood", action="store_true", help="E2 scene conditions against the training range, results/e2_scenes.png")
+    args = parser.parse_args()
+    if args.ood:
+        ood_report()
+        raise SystemExit
+
     # Dynamics check: u = (1, 0) for 10 steps from rest gives p_x = 0.5*u*t^2 = 0.5 m, v_x = u*t = 1 m/s
     n_check = 10
     U_check = torch.tensor([1.0, 0.0]).repeat(1, n_check, 1)  # [1, 10, 2]
