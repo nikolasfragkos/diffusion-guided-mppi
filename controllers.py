@@ -157,8 +157,8 @@ class GuidedMPPI(MPPI):
         cfg, st, K = self.cfg, self.scene, self.n_policy
         X = rollout(x, V)
         S = trajectory_cost(X, V, st.goal, st.obstacles)
-        # Plain exp(-S / lambda) weights: the base distribution is the sampling mixture itself
-        # (Williams et al. 2018, eqs. 14-15 and Sec. III-D2)
+        # Plain exp(-S / lambda) weights: the base distribution is the sampling distribution itself
+        # (alpha = 1 in Williams et al. 2018, Sec. III-D2, extended to the policy-Gaussian mixture)
         w = torch.softmax(-(S - S.min()) / cfg.lam, dim=0)
         ess = 1.0 / (w**2).sum()
 
