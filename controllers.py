@@ -50,9 +50,9 @@ class Controller(Protocol):
         ...
 
 
-def make_alpha(N: int = 256, seed: int = 0) -> MPPI:
-    """Gaussian MPPI with the locked config, only N and seed changed"""
-    return MPPI(MPPIConfig(N=N, seed=seed))
+def make_alpha(N: int = 256, seed: int = 0, lam: float = 1.0) -> MPPI:
+    """Gaussian MPPI with the locked config, only N, seed and (for E3) the temperature lam changed"""
+    return MPPI(MPPIConfig(N=N, seed=seed, lam=lam))
 
 
 def make_expert(seed: int = 0) -> MPPI:
@@ -133,8 +133,9 @@ class GuidedMPPI(MPPI):
         """Share of this episode's updates whose cheapest sample came from the policy"""
         return self._sum_best_policy / self._n_updates if self._n_updates else None
 
-    def _improve(self, x: torch.Tensor) -> None:
-        cfg, st, K = self.cfg, self.scene, self.n_policy
+    def _sample(self, x: torch.Tensor) -> torch.Tensor:
+        """The N control sequences [N, H, 2]: K policy chunks from state x, then N - K Gaussian perturbations of U"""
+        cfg, K = self.cfg, self.n_policy
         G = cfg.N - K
         parts = []
         if K > 0:
@@ -142,15 +143,23 @@ class GuidedMPPI(MPPI):
             parts.append(self.policy.chunks(obs, K, self.gen).to(self.device))  # [K, H, 2], already within U_MAX
         eps = cfg.sigma * torch.randn(G, cfg.H, 2, generator=self.gen, device=self.device)
         parts.append((self.U + eps).clamp(-U_MAX, U_MAX))
-        V = torch.cat(parts) if len(parts) > 1 else parts[0]  # [N, H, 2], policy samples first
+        return torch.cat(parts) if len(parts) > 1 else parts[0]  # policy samples first
+
+    def _improve(self, x: torch.Tensor) -> None:
+        V = self._sample(x)
         # From here on identical to MPPI._improve
         eps = V - self.U
+        _, w = self._score(x, V)
+        self.U = self.U +(w[:, None, None] * eps).sum(dim=0)  # equals sum_k w_k V_k since sum_k w_k = 1
+
+    def _score(self, x: torch.Tensor, V: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Costs S [N] and weights w [N] of the samples V from state x; fills debug and the running sums"""
+        cfg, st, K = self.cfg, self.scene, self.n_policy
         X = rollout(x, V)
         S = trajectory_cost(X, V, st.goal, st.obstacles)
         # Plain exp(-S / lambda) weights: the base distribution is the sampling mixture itself
         # (Williams et al. 2018, eqs. 14-15 and Sec. III-D2)
         w = torch.softmax(-(S - S.min()) / cfg.lam, dim=0)
-        self.U = self.U + (w[:, None, None] * eps).sum(dim=0)  # equals sum_k w_k V_k since sum_k w_k = 1
         ess = 1.0 / (w**2).sum()
 
         w_policy = w[:K].sum()
@@ -162,11 +171,47 @@ class GuidedMPPI(MPPI):
         self._n_updates += 1
         self._sum_w_policy += float(w_policy)
         self._sum_best_policy += float(best_policy)
+        return S, w
 
 
-def make_gamma(N: int = 256, seed: int = 0, frac: float = POLICY_FRACTION) -> GuidedMPPI:
+class RefinedGuidedMPPI(GuidedMPPI):
+    """Guided MPPI that keeps only its cheapest sample and refines it with n_refine Gaussian MPPI iterations"""
+
+    def __init__(
+        self, cfg: MPPIConfig, policy: FlowPolicy, n_policy: int, n_refine: int, device: torch.device | str = "cpu"
+    ) -> None:
+        if n_refine < 0:
+            raise ValueError(f"n_refine must be >= 0, got {n_refine}")
+        super().__init__(cfg, policy, n_policy, device)
+        self.n_refine = n_refine
+
+    def _improve(self, x: torch.Tensor) -> None:
+        cfg, st = self.cfg, self.scene
+        V = self._sample(x)
+        S, _ = self._score(x, V)  # debug and w_policy sums as in GuidedMPPI
+        # Coarse proposal from the mixture, then local refinement (Xue et al. 2024, Sec. III-B)
+        U = V[int(torch.argmin(S))]
+        for _ in range(self.n_refine):
+            # Williams et al. 2018, Algorithms 1 and 2, around the picked sequence
+            eps = cfg.sigma * torch.randn(cfg.N, cfg.H, 2, generator=self.gen, device=self.device)
+            V2 = (U + eps).clamp(-U_MAX, U_MAX)
+            S2 = trajectory_cost(rollout(x, V2), V2, st.goal, st.obstacles)
+            w2 = torch.softmax(-(S2 - S2.min()) / cfg.lam, dim=0)
+            U = U + (w2[:, None, None] * (V2 - U)).sum(dim=0)
+        self.U = U
+
+
+def make_gamma(N: int = 256, seed: int = 0, frac: float = POLICY_FRACTION, lam: float = 1.0) -> GuidedMPPI:
     """MPPI with round(frac * N) of its N rollouts from the flow policy (checkpoints/flow.pt), the rest Gaussian"""
-    return GuidedMPPI(MPPIConfig(N=N, seed=seed), get_policy(FLOW_CHECKPOINT), round(frac * N))
+    return GuidedMPPI(MPPIConfig(N=N, seed=seed, lam=lam), get_policy(FLOW_CHECKPOINT), round(frac * N))
+
+
+def make_gamma_refine(
+    N: int = 256, seed: int = 0, n_refine: int = 2, lam: float = 1.0, frac: float = POLICY_FRACTION
+) -> RefinedGuidedMPPI:
+    """Gamma's sampling, then the cheapest sample refined by n_refine Gaussian MPPI iterations of N samples each"""
+    cfg = MPPIConfig(N=N, seed=seed, lam=lam)
+    return RefinedGuidedMPPI(cfg, get_policy(FLOW_CHECKPOINT), round(frac * N), n_refine)
 
 
 CONTROLLERS: dict[str, Callable[..., Controller]] = {

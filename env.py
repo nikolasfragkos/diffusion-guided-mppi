@@ -38,7 +38,14 @@ FIGURE_SEEDS = range(0, 5)  # figures and GIFs
 TUNE_SEEDS = range(1000, 1020)  # lambda and sigma tuning
 TEST_SEEDS = range(10_000, 10_200)  # final evaluation, never tuned on
 TRAIN_SEEDS = range(20_000, 21_000)  # training demonstrations
-SEED_RANGES = {"FIGURE_SEEDS": FIGURE_SEEDS, "TUNE_SEEDS": TUNE_SEEDS, "TEST_SEEDS": TEST_SEEDS, "TRAIN_SEEDS": TRAIN_SEEDS}
+E3_SEEDS = range(30_000, 30_210)  # E3 controller seeds only, its scenes come from an offset
+SEED_RANGES = {
+    "FIGURE_SEEDS": FIGURE_SEEDS,
+    "TUNE_SEEDS": TUNE_SEEDS,
+    "TEST_SEEDS": TEST_SEEDS,
+    "TRAIN_SEEDS": TRAIN_SEEDS,
+    "E3_SEEDS": E3_SEEDS,
+}
 
 
 def _check_seed_ranges() -> None:
@@ -69,6 +76,7 @@ COLOR_GOAL = "black"
 COLOR_LINE = "#b5b5b5"  # straight start->goal line
 COLOR_COLLISION = "#d62728"
 COLOR_REFERENCE = "black"  # reference lines in result plots (expert)
+COLOR_SAMPLE = "#8c8c8c"  # Gaussian MPPI samples
 CMAP_DENSITY = "viridis"  # 2D histograms of visited positions
 FRAME_WIDTH = 0.6  # pt, axes frame, ticks and legend box
 TICK_STEP = 2.0  # m

@@ -12,6 +12,13 @@ The project compares:
 
 All controllers share one environment, one step cost and one interface (`reset(scene)`, `act(state) -> u`), so the comparison is fair.
 
+## Results at a glance
+
+- Two modes (`results/modes_symmetric.png`): on the mirror-symmetric scene, 46 of 50 flow chunks from the start pass above the blocker and 4 below, while the BC regressor averages the two modes, points straight ahead and collides with the blocker after 19 steps.
+- E1 (`results/e1_samples.png`): guided MPPI is cheaper than Gaussian MPPI at every sample count on the 200 test scenes (paired difference -78 +- 7 at N = 256) and matches the 2048 x 3 expert from N = 256 on.
+- E2 (`results/e2_ood.png`): under three distribution shifts, guided MPPI (N = 64) keeps 96.5-100% success while the policy alone falls to 1.5-5.5%.
+- E3 (`results/e3_lambda.png`, `results/e3_averaging.png`): no collision in 2520 episodes on near-symmetric scenes at any temperature lambda; weighted averaging does push guided MPPI's plan into the blocker (up to 0.41 m), but only a few steps after the start, and the next updates replan away from it.
+
 ## Installation
 
 Python 3.10 is required. PyTorch is installed as the CPU build. A GPU is used automatically when one is available.
@@ -32,14 +39,79 @@ py -3.10 -m venv .venv
 pip install -r requirements.txt
 ```
 
+## Reproducing every result
+
+Every command of the table in [Files in `results/`](#files-in-results), in dependency order: each command comes after everything it reads (`data/demos.npz`, the checkpoints, earlier CSV files). Run them from the repository root with the virtual environment active. The commands are the same on Ubuntu and Windows. The lines starting with `#` are comments: bash and PowerShell ignore them; in the Windows command prompt (cmd) skip them.
+
+```bash
+# No data needed
+python env.py
+python cost.py
+python mppi.py
+python mppi.py --sweep --seeds 0 1 2
+python mppi.py --sweep --lambda 1.0 --seeds 0 1 2
+python mppi.py --lambda-seeds
+python obs.py
+python collect_data.py --symmetric
+python collect_data.py --check
+python flow_policy.py --toy
+python evaluate.py --seeds tune
+python evaluate.py --controller expert --seeds tune
+# Demonstrations
+python collect_data.py
+python collect_data.py --inspect
+# Policies
+python flow_policy.py
+python flow_policy.py --check-chunks
+python bc_mse.py
+python bc_mse.py --check-chunks
+python controllers.py --modes
+# Test set and E1
+python experiments/e1_samples.py
+python evaluate.py --controller expert
+python experiments/e1_samples.py --plot-only
+python evaluate.py --controller beta
+python evaluate.py --controller bc
+python experiments/e1_samples.py --controllers gamma
+python evaluate.py --controller gamma --N 256
+python experiments/e1_samples.py --split
+python evaluate.py --controller expert --replay 10032
+python evaluate.py --controller expert --replay 10097
+python evaluate.py --replay 10032
+python evaluate.py --replay 10097
+python evaluate.py --controller beta --replay 10002
+python evaluate.py --controller bc --replay 10002
+python evaluate.py --controller expert --replay 10002
+python evaluate.py --controller beta --replay 10000
+python evaluate.py --controller bc --replay 10000
+python evaluate.py --controller expert --replay 10000
+python evaluate.py --controller gamma --N 256 --replay 10002
+python evaluate.py --controller gamma --N 256 --replay 10000
+python evaluate.py --controller gamma --N 8 --replay 10011
+python evaluate.py --N 8 --replay 10011
+# E2
+python env.py --ood
+python experiments/e2_ood.py
+python experiments/e2_ood.py --plot-only
+python experiments/e2_ood.py --gifs
+# E3
+python experiments/e3_modes.py
+python experiments/e3_modes.py --plot-only
+```
+
+The long steps on the reference machine (AMD Ryzen 5 5500U, CPU only): `python collect_data.py` about 7.8 minutes, `python flow_policy.py` about 1.9 minutes, `python bc_mse.py` about 2.0 minutes, `python experiments/e1_samples.py` about 2 minutes for alpha and `--controllers gamma` about 6 minutes, `python experiments/e1_samples.py --split` about 1 minute, `python experiments/e2_ood.py` about 9 minutes, `python env.py --ood` about 33 s and `python flow_policy.py --toy` about 14 s. The `--plot-only` lines only redraw from the CSV files; `python experiments/e1_samples.py --plot-only` and `python evaluate.py --controller gamma --N 256` repeat results that later or earlier lines also write, and give the same files.
+
+Every run is seeded: scenes by their seed, controllers by the scene seed (E3: by `E3_SEEDS`), and data splits, network weights, training noise and sampled chunks by fixed generator seeds. On the same machine and PyTorch build the commands reproduce the same numbers, except the milliseconds per control step; other hardware can differ in the last floating-point digits.
+
 ## Scene seeds
 
-A scene is fully determined by its seed, and every seed range has one purpose. The ranges are defined once in `env.py` (`FIGURE_SEEDS`, `TUNE_SEEDS`, `TEST_SEEDS`, `TRAIN_SEEDS`), and importing `env` raises an error if any two of them overlap.
+A scene is fully determined by its seed, and every seed range has one purpose. The ranges are defined once in `env.py` (`FIGURE_SEEDS`, `TUNE_SEEDS`, `TEST_SEEDS`, `TRAIN_SEEDS`, `E3_SEEDS`), and importing `env` raises an error if any two of them overlap.
 
 - 0-4: figures and GIFs.
 - 1000-1019: tuning of lambda and sigma.
 - 10000-10199: the test set (200 scenes). Results are reported on it, and no parameter is ever tuned on it.
 - 20000-20999: training demonstrations (1000 expert episodes).
+- 30000-30209 (`E3_SEEDS`): controller seeds of the 210 E3 episodes only. The E3 scenes are not drawn from these seeds; they are copies of `symmetric_scene(offset)` that carry the seed so that each episode has its own controller seed.
 
 When a controller is evaluated, every episode gets a fresh controller whose random seed equals the scene seed. Each episode is therefore independent of the others and can be replayed exactly on its own.
 
@@ -280,11 +352,11 @@ The offline check of `python flow_policy.py --check-chunks` with the BC chunk in
 
 The shared controller interface and factories. `controllers.py` defines the `Controller` protocol (`reset(scene)`, `act(state) -> u`) and the `CONTROLLERS` dictionary that scripts use to pick a controller by name:
 
-- `alpha`: `make_alpha(N=256, seed=0)`, Gaussian MPPI with the locked settings, only N and the seed changed.
+- `alpha`: `make_alpha(N=256, seed=0, lam=1.0)`, Gaussian MPPI with the locked settings, only N and the seed changed; `lam` sets the temperature lambda for E3, and its default is the locked value.
 - `expert`: `make_expert(seed=0)`, the same MPPI with N = 2048 and 3 updates per step.
 - `beta`: `make_beta(seed=0)`, the flow policy of `checkpoints/flow.pt` used directly as a controller.
 - `bc`: `make_bc(seed=0)`, the BC baseline of `checkpoints/bc_mse.pt`.
-- `gamma`: `make_gamma(N=256, seed=0, frac=POLICY_FRACTION)`, guided MPPI with K = round(frac * N) of its N samples from the flow policy.
+- `gamma`: `make_gamma(N=256, seed=0, frac=POLICY_FRACTION, lam=1.0)`, guided MPPI with K = round(frac * N) of its N samples from the flow policy; `lam` as for alpha.
 
 `beta` and `bc` are `PolicyController(policy, seed)` objects. At every control step `act(state)` encodes the observation, takes one chunk with `policy.chunks(obs, 1, gen)` and executes only its first action (the action horizon is 1: the policy plans 16 steps and replans at every step). Each controller owns a `torch.Generator` seeded with its seed, so an episode depends only on the scene and the seed. BC is deterministic, so its seed changes nothing. `get_policy(path)` loads a checkpoint as a `FlowPolicy` or `BCPolicy` according to its kind and caches it, so each file is read once per process.
 
@@ -293,7 +365,9 @@ The shared controller interface and factories. `controllers.py` defines the `Con
 - K = N/2 = 128 policy chunks, `policy.chunks(obs, K, gen)` from the current observation, drawn with the controller's own generator;
 - N - K = 128 Gaussian samples around the previous (warm-started) plan U, clamped to the control limits, exactly as in alpha.
 
-The rest of the update is alpha's, unchanged: each sample's cost S_k, weights w_k proportional to exp(-S_k / lambda), and U <- U + sum_k w_k (V_k - U), which equals the weighted average sum_k w_k V_k of the sampled sequences. The weights need no density of the flow policy, because the base distribution of the update is taken to be the sampling mixture itself (Williams et al. 2018, Sec. III-D2). A policy chunk that hits an obstacle pays the collision penalty and gets practically zero weight, so the cost filters the policy's mistakes. Besides MPPI's `X`, `S`, `w` and `ess`, the debug of each update holds `n_policy` (K), `w_policy` (the total weight of the K policy samples) and `best_policy` (1 if the cheapest sample is a policy sample); the properties `mean_w_policy` and `mean_best_policy` give their means over the episode. With `n_policy = 0` no policy call is made and the Gaussian draw is the same as alpha's, so the controller reproduces alpha bit for bit. Guided MPPI runs on the CPU, like the flow policy.
+The rest of the update is alpha's, unchanged: each sample's cost S_k, weights w_k proportional to exp(-S_k / lambda), and U <- U + sum_k w_k (V_k - U), which equals the weighted average sum_k w_k V_k of the sampled sequences. The weights need no density of the flow policy, because the base distribution of the update is taken to be the sampling mixture itself (Williams et al. 2018, Sec. III-D2). A policy chunk that hits an obstacle pays the collision penalty and gets practically zero weight, so the cost filters the policy's mistakes. Besides MPPI's `X`, `S`, `w` and `ess`, the debug of each update holds `n_policy` (K), `w_policy` (the total weight of the K policy samples) and `best_policy` (1 if the cheapest sample is a policy sample); the properties `mean_w_policy` and `mean_best_policy` give their means over the episode. With `n_policy = 0` no policy call is made and the Gaussian draw is the same as alpha's, so the controller reproduces alpha bit for bit. Guided MPPI runs on the CPU, like the flow policy. Internally, `_sample(x)` draws the N sequences (the K chunks first, then the Gaussian ones) and `_score(x, V)` computes the rollouts, costs, weights, the debug values and the running sums, so subclasses can reuse both.
+
+`make_gamma_refine(N=256, seed=0, n_refine=2, lam=1.0, frac=POLICY_FRACTION)` builds a `RefinedGuidedMPPI(cfg, policy, n_policy, n_refine)`, the "pick and refine" variant used in E3 (not in `CONTROLLERS`). Each update draws and scores the same N samples as gamma (same debug values and `w_policy` sums), but instead of averaging them it keeps only the cheapest, U = V[argmin S], the coarse-to-fine idea of Xue et al. 2024 (Sec. III-B). It then runs `n_refine` Gaussian MPPI iterations around U, each with N new samples from the controller's generator: V2 = clamp(U + sigma eps), weights w2 proportional to exp(-S2 / lambda), U <- U + sum_k w2_k (V2_k - U). One control step therefore costs N (1 + n_refine) rollouts and the same K policy chunks as gamma.
 
 `POLICY_FRACTION = 0.5` was checked on the tuning scenes with `python experiments/e1_samples.py --split`: 0.25 and 0.5 tie on successes (57 of 60), 0.25 is cheaper by less than one standard error, and 0.5 was kept.
 
@@ -394,6 +468,53 @@ Results (success, cost of successes):
 
 The policy alone collapses under every shift, while gamma loses at most 3.5 points of success and stays cheaper than alpha under every condition. The weight of the policy samples falls as the scenes move away from the training data (to 0.58 when rotated, close to their 0.5 share of the samples), so the Gaussian half carries more of the update; this is why gamma degrades gradually. Gamma's failures: on many 3 collisions with an obstacle and 1 with the wall; on rotated 4 wall collisions late in the episode, 1 obstacle collision and 2 timeouts. The replays (`--gifs`) show gamma succeeding on seed 10000 under all three conditions where beta collides after 13 (many), 29 (large) and 12 (rotated) steps. In gamma's rotated timeout (seed 10032) the robot stops 0.343 m from the goal, just outside the 0.3 m success radius, from step 44 on: the policy chunks there propose to hold still, they take 95% of the weight, and their cost differences near the goal (about 0.5-0.9) are below lambda = 1, so the update averages about 30 nearly equal "hold still" chunks. Alpha succeeds on the same scene in 54 steps.
 
+### `python experiments/e3_modes.py`
+
+Experiment E3: mode averaging. Where the two ways around an obstacle cost nearly the same, the MPPI update (a weighted average of the samples) can mix samples that pass on different sides into a plan that passes through the obstacle. E3 measures how often that happens and how the temperature lambda changes it.
+
+- Scenes: `symmetric_scene(offset)` with the blocker shifted in y by each of 21 offsets from -0.3 to 0.3 m in steps of 0.03 m (`E3_OFFSETS`), 10 episodes per offset (`E3_PER_OFFSET`), 210 episodes per run. `e3_scenes()` gives the k-th scene the seed `E3_SEEDS[k]` (30000-30209), and each episode gets a fresh controller seeded by that seed. An offset of +0.3 m makes the right side (below the blocker) the shorter way.
+- Controllers: alpha and gamma with N = 64 (`E3_N`) at each lambda in `E3_LAMBDAS` = (0.01, 0.1, 1, 10, 100), and the pick-and-refine variant (`make_gamma_refine`) with 1 and 2 refinement iterations (`E3_REFINE`) at lambda = 1. The runs are named `<controller>_lam<lambda>`, e.g. `alpha_lam0.01`, `gamma_lam10`, `refine1_lam1`, `refine2_lam1`.
+- `sides(X, scene)` gives each rollout +1 (left) or -1 (right) by the rule of `passing_side`, at the rollout point closest to the blocker centre. Before the rollouts reach the blocker this is simply whether they end above or below its centre.
+- `SplitRecorder(controller, scene)` wraps a controller with the `reset` / `act` interface and, after each `act` while the robot's x is still below the blocker centre's x, reads the update's samples, weights, costs and plan:
+  - split: W_L is the total weight of the samples passing left, and split = min(W_L, 1 - W_L) (0: all weight on one side, 0.5: even); the episode keeps `max_split`.
+  - blend: the plan, rolled out from the current state, enters the blocker (real check, no margin) while the cheapest sample does not. Its depth is the largest penetration of the plan into the blocker. The episode keeps the number of blends, the first blend step, `max_blend_depth` and the step of the deepest blend (`deepest_blend_step`).
+  - For pick and refine the split is measured on the weights of the first stage, which no longer move the plan.
+
+Options:
+
+- `--controllers alpha gamma refine`: what to run (default all three).
+- `--lambdas 0.01 0.1 1 10 100`: the lambdas of alpha and gamma (default `E3_LAMBDAS`); the refine runs always use lambda = 1.
+- `--plot-only`: run nothing; print the report and redraw both figures from the CSV files.
+- `--one-step`: instead of the experiment, one gamma update (N = 64) from the start of `symmetric_scene(0.0)` for each lambda and controller seeds 0-19. Prints per lambda the mean W_L, the number of seeds with min(W_L, 1 - W_L) > 0.2, the mean ESS, the mean `w_policy`, the mean |y - 5| at the end of the new plan, and the standard deviation of the end y of the 32 policy chunks (0.342 m). The ESS grows from 1.03 at lambda = 0.01 to 40.8 at lambda = 100 and the split seeds from 0 to 12 of 20, while the mean W_L stays at 0.78-0.83: lambda decides whether a seed commits to one side, not which side is preferred. At the start no rollout reaches the blocker (the rollouts end before x = 3.5 m, the blocker's edge is at x = 4 m), so the averaged plan stays in free space. Saves nothing.
+
+The full run takes about 7.5 minutes on the reference machine (the two refine runs about 2 minutes).
+
+Saves:
+
+- `results/e3/<run>.csv`: one row per episode with the columns of `results/eval/` (`ms_per_step` includes the recorder's work) plus `lam`, `offset`, `side` (`passing_side` of the path), `max_split`, `blends`, `first_blend`, `max_blend_depth` and `deepest_blend_step`. `deepest_blend_step` was added after the first runs, so only `gamma_lam10.csv` has it until the other runs are repeated; the other columns of that file were checked to be identical before and after.
+- `results/e3_modes.csv`: one row per run, sorted by controller and then lambda: the summary of `evaluate.py` (success, collision and timeout rates, cost and steps of successes with SE, ESS, milliseconds per step), the 95% Wilson interval of the collision rate, the share of episodes passing left, the number of episodes with `max_split` > 0.2, the total blends and the mean `w_policy`.
+- `results/e3_lambda.png` and `results/e3_lambda.pdf`: against lambda on a log axis, alpha in blue and gamma in orange, pick and refine as open orange markers just right of lambda = 1 (1 then 2 iterations): (a) collision rate with its Wilson interval (solid) and timeout rate (dashed); (b) share of episodes passing left, with a dotted line at 0.5 and a dashed line at the policy's own left share (200 flow chunks from the start of each offset scene, generator seed 0, classified with `sides()` and averaged over the offsets; printed, 0.827); (c) mean cost of successes +- SE on a log axis.
+- `results/e3_averaging.png` and `results/e3_averaging.pdf`: the episode of `gamma_lam10.csv` with the deepest blend (scene seed 30202, offset +0.30 m), rerun up to its `deepest_blend_step` (step 4, robot at (1.16, 5.03)). The controller's generator state and warm-start plan are copied there, and one update is made with lambda = 10 and one with lambda = 0.01, so both weight the same 64 samples; the script prints that the samples are identical and that the lambda = 10 update reproduces the episode's plan. (a) lambda = 10 and (b) lambda = 0.01: policy chunks in blue (left) or orange (right), Gaussian samples in grey, line width and opacity growing with w / max(w), the new plan rolled out as a thick dashed black line, W_L, W_R and the ESS in the titles; (c) the whole episode at lambda = 10 with the robot marked at that step.
+
+Results (210 episodes per run):
+
+| Controller | lambda | Success | Collision (95% CI) | Timeout | Cost of successes | Steps | ESS | Left | Split episodes | Blends | w_policy |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| alpha | 0.01 | 100% | 0% (0-1.8%) | 0% | 1057.6 +- 2.3 | 45.3 | 1.0 | 54.3% | 2 | 0 | - |
+| alpha | 0.1 | 100% | 0% (0-1.8%) | 0% | 1057.7 +- 2.2 | 45.3 | 1.2 | 53.8% | 10 | 0 | - |
+| alpha | 1 | 100% | 0% (0-1.8%) | 0% | 1056.6 +- 2.5 | 47.5 | 9.8 | 53.3% | 52 | 0 | - |
+| alpha | 10 | 100% | 0% (0-1.8%) | 0% | 1137.3 +- 3.8 | 68.9 | 37.4 | 51.4% | 162 | 1 | - |
+| alpha | 100 | 74.3% | 0% (0-1.8%) | 25.7% | 2415.6 +- 26.7 | 110.6 | 58.3 | 50.0% | 201 | 0 | - |
+| gamma | 0.01 | 100% | 0% (0-1.8%) | 0% | 988.7 +- 1.0 | 47.5 | 6.3 | 61.0% | 1 | 0 | 0.974 |
+| gamma | 0.1 | 100% | 0% (0-1.8%) | 0% | 988.8 +- 1.0 | 48.1 | 16.5 | 60.0% | 24 | 2 | 0.976 |
+| gamma | 1 | 100% | 0% (0-1.8%) | 0% | 988.0 +- 0.9 | 47.5 | 21.3 | 71.0% | 108 | 7 | 0.959 |
+| gamma | 10 | 100% | 0% (0-1.8%) | 0% | 1008.6 +- 1.7 | 48.3 | 36.9 | 94.8% | 97 | 6 | 0.734 |
+| gamma | 100 | 100% | 0% (0-1.8%) | 0% | 1166.2 +- 14.1 | 53.8 | 46.8 | 98.1% | 109 | 0 | 0.535 |
+| refine1 | 1 | 100% | 0% (0-1.8%) | 0% | 993.3 +- 0.9 | 45.6 | 21.0 | 57.6% | 134 | 0 | 0.963 |
+| refine2 | 1 | 100% | 0% (0-1.8%) | 0% | 994.0 +- 0.9 | 45.3 | 20.8 | 54.8% | 129 | 0 | 0.964 |
+
+No run collides: 0 of 2520 episodes, so each run's collision rate is below 1.8% with 95% confidence. Mode averaging does occur. Gamma's plan enters the blocker while its cheapest sample does not 15 times, in 14 of its 1050 episodes, and in `e3_averaging.png` (a) the plan, a mix of one left policy chunk (W_L = 0.63) and Gaussian samples passing right (W_R = 0.37, ESS 2.3), ends 0.413 m inside the blocker, while the same samples at lambda = 0.01 give the left chunk alone, 0.228 m clear of it. The blends never became a collision because they all happen early: every gamma blend is at control step 2, 3 or 4, with the robot less than 0.2 m from the start and almost 3 m from the blocker's edge. In the deepest blend the plan is inside the blocker only at its last two steps, 1.5-1.6 s ahead. Only the first control of the plan is executed; the next updates charge the blended plan the collision penalty and the 0.15 m margin, and no gamma episode blends after step 4. Alpha blends once (lambda = 10, step 10): its samples are one Gaussian cloud around the previous plan, too narrow to hold collision-free samples on both sides of a 2 m blocker, so its weights split often (up to 201 episodes) without its plan entering the blocker. What lambda changes instead is the side and the cost. Gamma's left share rises from 61% to 98% as lambda grows, above the policy's own 83%: with flat weights the plan follows the majority of the chunks rather than the cheaper side. Alpha with flat weights (ESS 58 of 64 at lambda = 100) averages its noise to almost zero, barely improves its plan, and times out in 25.7% of the episodes, with 2.3 times the cost of its successes at lambda = 1; gamma's chunks are good plans on their own, so its cost rises only to 1166. Pick and refine removes the blends and passes left in 55-58%, close to alpha, but it costs about 5 more than gamma at lambda = 1 (paired over the 210 scenes of the CSV files, +5.4 +- 1.1 with 1 iteration, +6.0 +- 1.1 with 2, and 2 iterations no better than 1).
+
 ### Files in `results/`
 
 Every file in `results/` and the command that makes it:
@@ -440,6 +561,8 @@ Every file in `results/` and the command that makes it:
 | `e2/<condition>_<controller>.csv` for condition in {many, large, rotated} and controller in {alpha, gamma, beta, expert}, `e2_ood.csv`, `e2_ood.png`, `e2_ood.pdf` | `python experiments/e2_ood.py` (after the test-set runs alpha_N64, gamma_N64, beta and expert) |
 | `e2_ood.csv`, `e2_ood.png`, `e2_ood.pdf` from the CSVs on disk | `python experiments/e2_ood.py --plot-only` |
 | `e2/replay/<condition>_beta_10000.gif`, `e2/replay/<condition>_gamma_10000.gif` and their `_last10.png` for condition in {many, large, rotated}; `e2/replay/rotated_gamma_10032.gif`, `e2/replay/rotated_alpha_10032.gif` and their `_last10.png` | `python experiments/e2_ood.py --gifs` (after `python experiments/e2_ood.py`) |
+| `e3/<controller>_lam<lambda>.csv` for controller in {alpha, gamma} and lambda in {0.01, 0.1, 1, 10, 100}, `e3/refine1_lam1.csv`, `e3/refine2_lam1.csv`, `e3_modes.csv`, `e3_lambda.png`, `e3_lambda.pdf`, `e3_averaging.png`, `e3_averaging.pdf` | `python experiments/e3_modes.py` (after `python flow_policy.py`) |
+| `e3_modes.csv`, `e3_lambda.png`, `e3_lambda.pdf`, `e3_averaging.png`, `e3_averaging.pdf` from the CSVs on disk | `python experiments/e3_modes.py --plot-only` |
 
 ## References
 
