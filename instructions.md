@@ -422,7 +422,7 @@ Options:
 
 Run `python evaluate.py --controller expert` and `python evaluate.py --controller beta` first so that the figure includes the expert and beta lines.
 
-Results: gamma is cheaper than alpha at every N (paired difference -154 at N = 8, -78 +- 7 at 256, -56 +- 4 at 1024, cheaper on 83-96% of the scenes) and matches the expert from N = 256 (+11.8 +- 8.0 at 256, -3.4 +- 5.4 at 1024). Its success rate equals alpha's from N = 32 on but is lower at N = 8 (90.5% against 96.0%). Each policy sample costs a 10-step Euler integration, so at equal N gamma is 2.6-4.7 times slower per step; at an equal time budget below about 3 ms per step alpha is as good or better, and gamma pays off above about 4 ms (N >= 128), where it reaches costs that alpha does not reach with N = 1024.
+Results: gamma is cheaper than alpha at every N (paired difference -154 at N = 8, -78 +- 7 at 256, -56 +- 4 at 1024, cheaper on 83-96% of the scenes) and matches the expert from N = 256 (+11.8 +- 8.0 at 256, -3.4 +- 5.4 at 1024). Its success rate equals alpha's from N = 32 on but is lower at N = 8 (90.5% against 96.0%). Each policy sample costs a 10-step Euler integration, so at equal N gamma is 2.6-4.8 times slower per step; at an equal time budget below about 3 ms per step alpha is as good or better, and gamma pays off above about 4 ms (N >= 128), where it reaches costs that alpha does not reach with N = 1024.
 
 ### `python experiments/e2_ood.py`
 

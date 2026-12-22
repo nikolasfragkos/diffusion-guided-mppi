@@ -69,7 +69,7 @@ Cost is the mean ± standard error over successful episodes only; for (β) and B
 
 - (γ) with N = 64 reaches a mean cost of 1218.9 ± 23.8, against 1223.2 ± 18.6 for (α) with N = 1024; both succeed on all 200 scenes.
 - At N = 256, paired on the same 200 scenes, (γ) is cheaper than (α) by 77.7 ± 7.4 and cheaper on 95.5% of them; against the expert, on the 198 scenes both solve, it is +11.8 ± 8.0.
-- Sampling the policy costs CPU time: every chunk is a 10-step Euler integration of the network, so at equal N (γ) takes 2.6-4.7 times as long per step as (α) (7.49 against 1.55 ms at N = 256). (γ) with N = 64 (3.41 ms) is slower than (α) with N = 1024 (2.68 ms); below about 3 ms per step (α) is as good or better, and (γ) pays off above about 4 ms (N ≥ 128).
+- Sampling the policy costs CPU time: every chunk is a 10-step Euler integration of the network, so at equal N (γ) takes 2.6-4.8 times as long per step as (α) (7.49 against 1.55 ms at N = 256). (γ) with N = 64 (3.41 ms) is slower than (α) with N = 1024 (2.68 ms); below about 3 ms per step (α) is as good or better, and (γ) pays off above about 4 ms (N ≥ 128).
 
 ### E2: distribution shift
 
@@ -101,7 +101,7 @@ When the two ways around an obstacle cost nearly the same, the weighted average 
 ## Findings and limitations
 
 - The policy alone fails even on scenes like its training data: 13.5% success for (β) and 23.0% for BC on the test scenes, nearly all collisions around steps 14-21 at about 3.6 m/s, and the same on training scenes. Small action errors compound (Ross et al. 2011); inside MPPI the same policy succeeds on all 200 test scenes.
-- Guided MPPI needs 2.6-4.7 times the CPU time per step of Gaussian MPPI at the same N, because every policy sample is a 10-step Euler integration.
+- Guided MPPI needs 2.6-4.8 times the CPU time per step of Gaussian MPPI at the same N, because every policy sample is a 10-step Euler integration.
 - At very small N the policy can mislead the controller: with N = 8, (γ) succeeds on 90.5% of the test scenes against 96.0% for (α). In scene 10011 the policy's chunks build up speed (3.6 m/s at the impact, against at most 2.4 m/s for (α)) until, from step 20, none of the 8 samples is collision-free.
 - (γ) can stall near the goal on shifted scenes: in rotated scene 10032 the robot stops 0.343 m from the goal (success radius 0.3 m) from step 44 on. The policy chunks propose to hold still, take 95% of the weight and differ in cost by about 0.5-0.9, below λ = 1; (α) succeeds on the same scene in 54 steps.
 - With flat weights (λ = 10 and 100) (γ) follows the majority of the policy's chunks rather than the cheaper side (94.8% and 98.1% left passes in E3), and pick and refine, which avoids averaging, costs more than (γ) (+5.4 ± 1.1 with 1 refinement iteration, +6.0 ± 1.1 with 2).
