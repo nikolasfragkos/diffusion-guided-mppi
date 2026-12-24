@@ -1,6 +1,7 @@
 """Controllers sharing the reset(scene) and act(state) -> u interface"""
 
 import argparse
+import time
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
@@ -30,7 +31,7 @@ from env import (
     symmetric_scene,
 )
 from cost import trajectory_cost
-from flow_policy import FLOW_CHECKPOINT, FlowPolicy, load_policy
+from flow_policy import EULER_STEPS, FLOW_CHECKPOINT, FlowPolicy, load_policy
 from mppi import EXPERT_CONFIG, MPPI, MPPIConfig
 from obs import encode_obs
 
@@ -74,26 +75,34 @@ def get_policy(path: Path | str) -> FlowPolicy | BCPolicy:
 class PolicyController:
     """Executes the first action of one policy chunk per step, replanning every step (T_a = 1)"""
 
-    def __init__(self, policy: FlowPolicy | BCPolicy, seed: int = 0) -> None:
+    def __init__(self, policy: FlowPolicy | BCPolicy, seed: int = 0, n_euler: int = EULER_STEPS) -> None:
         self.policy = policy
+        self.n_euler = n_euler  # used only by a FlowPolicy
         self.gen = torch.Generator().manual_seed(seed)  # sampling noise of this controller only
         self.scene: Scene | None = None
         self.debug: dict[str, torch.Tensor] = {}
+        self.profile = False  # as in MPPI
+        self.phase_s = {"policy": 0.0, "rollout": 0.0}
 
     def reset(self, scene: Scene) -> None:
         self.scene = scene
         self.debug = {}
+        self.phase_s = {"policy": 0.0, "rollout": 0.0}
 
     def act(self, state: np.ndarray) -> np.ndarray:
+        kwargs = {"n_steps": self.n_euler} if isinstance(self.policy, FlowPolicy) else {}
+        t0 = time.perf_counter()
         obs = encode_obs(np.asarray(state, dtype=np.float32), self.scene)
-        chunk = self.policy.chunks(obs, 1, self.gen)[0]  # [H, 2], m/s^2
+        chunk = self.policy.chunks(obs, 1, self.gen, **kwargs)[0]  # [H, 2], m/s^2
+        if self.profile:
+            self.phase_s["policy"] += time.perf_counter() - t0
         self.debug = {"plan": chunk}
         return chunk[0].numpy()
 
 
-def make_beta(seed: int = 0) -> PolicyController:
-    """Flow-matching policy (checkpoints/flow.pt), one sampled chunk per step"""
-    return PolicyController(get_policy(FLOW_CHECKPOINT), seed=seed)
+def make_beta(seed: int = 0, n_euler: int = EULER_STEPS) -> PolicyController:
+    """Flow-matching policy (checkpoints/flow.pt), one chunk per step sampled with n_euler Euler steps"""
+    return PolicyController(get_policy(FLOW_CHECKPOINT), seed=seed, n_euler=n_euler)
 
 
 def make_bc(seed: int = 0) -> PolicyController:
@@ -104,12 +113,20 @@ def make_bc(seed: int = 0) -> PolicyController:
 class GuidedMPPI(MPPI):
     """MPPI whose first n_policy samples are flow-policy chunks and the other N - n_policy Gaussian perturbations"""
 
-    def __init__(self, cfg: MPPIConfig, policy: FlowPolicy, n_policy: int, device: torch.device | str = "cpu") -> None:
+    def __init__(
+        self,
+        cfg: MPPIConfig,
+        policy: FlowPolicy,
+        n_policy: int,
+        device: torch.device | str = "cpu",
+        n_euler: int = EULER_STEPS,
+    ) -> None:
         if not 0 <= n_policy <= cfg.N:
             raise ValueError(f"n_policy must be in [0, {cfg.N}], got {n_policy}")
         super().__init__(cfg, device)
         self.policy = policy
         self.n_policy = n_policy
+        self.n_euler = n_euler
         self.raw_scene: Scene | None = None
         self._reset_sums()
 
@@ -139,8 +156,11 @@ class GuidedMPPI(MPPI):
         G = cfg.N - K
         parts = []
         if K > 0:
+            t0 = time.perf_counter()
             obs = encode_obs(x.cpu().numpy(), self.raw_scene)
-            parts.append(self.policy.chunks(obs, K, self.gen).to(self.device))  # [K, H, 2], already within U_MAX
+            parts.append(self.policy.chunks(obs, K, self.gen, n_steps=self.n_euler).to(self.device))  # [K, H, 2], already within U_MAX
+            if self.profile:
+                self.phase_s["policy"] += time.perf_counter() - t0
         eps = cfg.sigma * torch.randn(G, cfg.H, 2, generator=self.gen, device=self.device)
         parts.append((self.U + eps).clamp(-U_MAX, U_MAX))
         return torch.cat(parts) if len(parts) > 1 else parts[0]  # policy samples first
@@ -155,8 +175,11 @@ class GuidedMPPI(MPPI):
     def _score(self, x: torch.Tensor, V: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Costs S [N] and weights w [N] of the samples V from state x; fills debug and the running sums"""
         cfg, st, K = self.cfg, self.scene, self.n_policy
+        t0 = time.perf_counter()
         X = rollout(x, V)
         S = trajectory_cost(X, V, st.goal, st.obstacles)
+        if self.profile:
+            self.phase_s["rollout"] += time.perf_counter() - t0
         # Plain exp(-S / lambda) weights: the base distribution is the sampling distribution itself
         # (alpha = 1 in Williams et al. 2018, Sec. III-D2, extended to the policy-Gaussian mixture)
         w = torch.softmax(-(S - S.min()) / cfg.lam, dim=0)
@@ -201,9 +224,12 @@ class RefinedGuidedMPPI(GuidedMPPI):
         self.U = U
 
 
-def make_gamma(N: int = 256, seed: int = 0, frac: float = POLICY_FRACTION, lam: float = 1.0) -> GuidedMPPI:
+def make_gamma(
+    N: int = 256, seed: int = 0, frac: float = POLICY_FRACTION, lam: float = 1.0, n_euler: int = EULER_STEPS
+) -> GuidedMPPI:
     """MPPI with round(frac * N) of its N rollouts from the flow policy (checkpoints/flow.pt), the rest Gaussian"""
-    return GuidedMPPI(MPPIConfig(N=N, seed=seed, lam=lam), get_policy(FLOW_CHECKPOINT), round(frac * N))
+    cfg = MPPIConfig(N=N, seed=seed, lam=lam)
+    return GuidedMPPI(cfg, get_policy(FLOW_CHECKPOINT), round(frac * N), n_euler=n_euler)
 
 
 def make_gamma_refine(

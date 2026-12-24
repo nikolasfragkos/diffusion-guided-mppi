@@ -336,10 +336,10 @@ class FlowPolicy:
         self.info = {k: v for k, v in ck.items() if k != "state_dict"}  # config, history, held-out episodes, settings
 
     @torch.no_grad()
-    def chunks(self, obs, n: int = 1, gen: torch.Generator | None = None) -> torch.Tensor:
-        """n chunks [n, H, 2] in m/s^2 for one raw observation [18], clipped to the control limits"""
+    def chunks(self, obs, n: int = 1, gen: torch.Generator | None = None, n_steps: int = EULER_STEPS) -> torch.Tensor:
+        """n chunks [n, H, 2] in m/s^2 for one raw observation [18] from n_steps Euler steps, clipped to the control limits"""
         o = (torch.as_tensor(obs, dtype=torch.float32) - self.obs_mean) / self.obs_std
-        a = sample(self.model, o.expand(n, -1), self.model.act_dim, EULER_STEPS, gen)
+        a = sample(self.model, o.expand(n, -1), self.model.act_dim, n_steps, gen)
         return (a.clamp(-1.0, 1.0) * self.act_scale).reshape(n, self.horizon, 2)
 
 

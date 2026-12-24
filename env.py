@@ -318,6 +318,7 @@ def run_episode(controller: Any, scene: Scene, record: bool = False) -> dict[str
         "timeout": not (success or collision),
         "steps": len(inputs),
         "mean_ess": float(np.mean(ess)) if ess else None,
+        "ms": ms,  # act() time of every step
         "ms_per_step": float(np.mean(ms)),
     }
     if record:

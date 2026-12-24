@@ -3,6 +3,7 @@
 import argparse
 import csv
 import math
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -60,11 +61,14 @@ class MPPI:
         self.scene = None
         self.U = torch.zeros(cfg.H, 2, device=self.device)
         self.debug: dict[str, torch.Tensor] = {}
+        self.profile = False  # True: add the seconds of each phase to phase_s
+        self.phase_s = {"policy": 0.0, "rollout": 0.0}  # sums since reset
 
     def reset(self, scene: Scene) -> None:
         self.scene = scene_to_torch(scene, self.device)
         self.U = torch.zeros(self.cfg.H, 2, device=self.device)
         self.debug = {}
+        self.phase_s = {"policy": 0.0, "rollout": 0.0}
 
     def _improve(self, x: torch.Tensor) -> None:
         cfg, st = self.cfg, self.scene
@@ -72,8 +76,11 @@ class MPPI:
         eps = cfg.sigma * torch.randn(cfg.N, cfg.H, 2, generator=self.gen, device=self.device)
         V = (self.U + eps).clamp(-U_MAX, U_MAX)
         eps = V - self.U  # noise actually applied
+        t0 = time.perf_counter()
         X = rollout(x, V)
         S = trajectory_cost(X, V, st.goal, st.obstacles)
+        if self.profile:
+            self.phase_s["rollout"] += time.perf_counter() - t0
         w = torch.softmax(-(S - S.min()) / cfg.lam, dim=0)
         self.U = self.U + (w[:, None, None] * eps).sum(dim=0)
         ess = 1.0 / (w**2).sum()
