@@ -24,11 +24,13 @@ pip install -r requirements.txt
 
 ## Reproducing every result
 
-Every command of the table in [Files in `results/`](#files-in-results), in dependency order: each command comes after everything it reads (`data/demos.npz`, the checkpoints, earlier CSV files). Run them from the repository root with the virtual environment active. The commands are the same on Ubuntu and Windows. The lines starting with `#` are comments: bash and PowerShell ignore them; in the Windows command prompt (cmd) skip them.
+Every command of the table in [Files in `results/`](#files-in-results) and a few checks that save nothing, in dependency order: each command comes after everything it reads (`data/demos.npz`, the checkpoints, earlier CSV files). Run them from the repository root with the virtual environment active. The commands are the same on Ubuntu and Windows. The lines starting with `#` are comments: bash and PowerShell ignore them; in the Windows command prompt (cmd) skip them.
 
 ```bash
 # No data needed
 python env.py
+python env_unicycle.py
+python env_unicycle.py --expert
 python cost.py
 python mppi.py
 python mppi.py --sweep --seeds 0 1 2
@@ -37,12 +39,14 @@ python mppi.py --lambda-seeds
 python obs.py
 python collect_data.py --symmetric
 python collect_data.py --check
+python collect_data.py --env unicycle --check
 python flow_policy.py --toy
 python evaluate.py --seeds tune
 python evaluate.py --controller expert --seeds tune
 # Demonstrations
 python collect_data.py
 python collect_data.py --inspect
+python collect_data.py --env unicycle
 # Policies
 python flow_policy.py
 python flow_policy.py --check-chunks
@@ -97,21 +101,24 @@ python experiments/e4_timing.py --report
 python experiments/e5_dial.py --plot-only
 python experiments/e5_dial.py --gifs
 python experiments/e5_dial.py --modes
+# Check of the code against the stored CSV files
+python evaluate.py --regression
 ```
 
-The long steps on the reference machine (AMD Ryzen 5 5500U, CPU only): `python collect_data.py` about 7.8 minutes, `python flow_policy.py` about 1.9 minutes, `python bc_mse.py` about 2.0 minutes, `python experiments/e1_samples.py` about 2 minutes for alpha and `--controllers gamma` about 6 minutes, `python experiments/e1_samples.py --split` about 1 minute, `python experiments/e2_ood.py` about 9 minutes, `python experiments/e4_timing.py` about 4 minutes and `--euler` about 2.7 minutes, `python experiments/e5_dial.py --tune` about 1.5 minutes and `--modes` about 1 minute, `python env.py --ood` about 33 s and `python flow_policy.py --toy` about 14 s. The `--plot-only` lines only redraw from the CSV files; `python experiments/e1_samples.py --plot-only` and `python evaluate.py --controller gamma --N 256` repeat results that later or earlier lines also write, and give the same files. The second `python experiments/e4_timing.py`, under E5, repeats the first with the same controllers, delta and epsilon included; `--report` and `--plot-only` after it bring the E4 and E5 figures in line with the last timing.
+The long steps on the reference machine (AMD Ryzen 5 5500U, CPU only): `python collect_data.py` about 7.8 minutes and `--env unicycle` roughly 20 minutes (estimated from single episodes), `python env_unicycle.py --expert` about 1.5 minutes, `python flow_policy.py` about 1.9 minutes, `python bc_mse.py` about 2.0 minutes, `python experiments/e1_samples.py` about 2 minutes for alpha and `--controllers gamma` about 6 minutes, `python experiments/e1_samples.py --split` about 1 minute, `python experiments/e2_ood.py` about 9 minutes, `python experiments/e4_timing.py` about 4 minutes and `--euler` about 2.7 minutes, `python experiments/e5_dial.py --tune` about 1.5 minutes and `--modes` about 1 minute, `python env.py --ood` about 33 s and `python flow_policy.py --toy` about 14 s. The `--plot-only` lines only redraw from the CSV files; `python experiments/e1_samples.py --plot-only` and `python evaluate.py --controller gamma --N 256` repeat results that later or earlier lines also write, and give the same files. The second `python experiments/e4_timing.py`, under E5, repeats the first with the same controllers, delta and epsilon included; `--report` and `--plot-only` after it bring the E4 and E5 figures in line with the last timing.
 
 Every run is seeded: scenes by their seed, controllers by the scene seed (E3: by `E3_SEEDS`), and data splits, network weights, training noise and sampled chunks by fixed generator seeds. On the same machine and PyTorch build the commands reproduce the same numbers, except the milliseconds per control step; other hardware can differ in the last floating-point digits.
 
 ## Scene seeds
 
-A scene is fully determined by its seed, and every seed range has one purpose. The ranges are defined once in `env.py` (`FIGURE_SEEDS`, `TUNE_SEEDS`, `TEST_SEEDS`, `TRAIN_SEEDS`, `E3_SEEDS`), and importing `env` raises an error if any two of them overlap.
+A scene is fully determined by its seed, and every seed range has one purpose. The ranges are defined once in `env.py` (`FIGURE_SEEDS`, `TUNE_SEEDS`, `TEST_SEEDS`, `TRAIN_SEEDS`, `E3_SEEDS`, `E6_TEST_SEEDS`, `E6_TRAIN_SEEDS`, `E6_TUNE_SEEDS`), and importing `env` raises an error if any two of them overlap.
 
 - 0-4: figures and GIFs.
 - 1000-1019: tuning of lambda and sigma.
 - 10000-10199: the test set (200 scenes). Results are reported on it, and no parameter is ever tuned on it.
 - 20000-20999: training demonstrations (1000 expert episodes).
 - 30000-30209 (`E3_SEEDS`): controller seeds of the 210 E3 episodes only. The E3 scenes are not drawn from these seeds; they are copies of `symmetric_scene(offset)` that carry the seed so that each episode has its own controller seed.
+- 40000-40199 (`E6_TEST_SEEDS`), 50000-50999 (`E6_TRAIN_SEEDS`) and 60000-60049 (`E6_TUNE_SEEDS`): test, training and tuning scenes of the unicycle (`make_gap_scene`).
 
 When a controller is evaluated, every episode gets a fresh controller whose random seed equals the scene seed. Each episode is therefore independent of the others and can be replayed exactly on its own.
 
@@ -126,6 +133,7 @@ Environment, dynamics and the obstacle-blind PD baseline.
 - Prints a dynamics check: a constant input u = (1, 0) for 10 steps from rest must give p_x = 0.5 m and v_x = 1 m/s (exact zero-order-hold discretization, so the error is float32 rounding only).
 - Prints the outcome of the PD baseline (`success`, `collision` or `timeout`) for seeds 0-4. The PD controller drives straight at the goal, so it collides with the obstacle that every scene places on the start-goal line.
 - `run_episode(controller, scene)`, which every script uses for closed-loop runs, returns the trajectory, the inputs, the outcome, the number of steps, the mean ESS, `ms` (the list of `act()` times in milliseconds, one per step) and `ms_per_step` (its mean).
+- The robot is a `Robot(name, step, u_max, max_steps, speed)`: the dynamics `step([N, 4], [N, 2]) -> [N, 4]`, the limit of each input, the episode length and the speed in m/s of a state [4]. `scene.robot` gives it (`DOUBLE_INTEGRATOR`, or `UNICYCLE` for the gap scenes of `env_unicycle.py`), `scene.initial_state()` the first state [4] (at rest at the start for the double integrator), and `scene.dist` the distance to the goal used by the cost: None for the straight line, or a function of positions [..., 2] that returns [...] in m, and the goal term is then W_G dist(p)^2. `run_episode`, the MPPI controllers and the GIFs take the dynamics and the limits from there; `rollout(x0, U, step_fn=step)` uses the double integrator unless another step is given.
 - Saves:
   - `results/scenes.png` and `results/scenes.pdf`: the scenes of seeds 0-4 (start, goal, obstacles, straight start-goal line).
   - `results/pd_baseline.png`: the same scenes with the PD trajectory and its collision point.
@@ -152,6 +160,45 @@ The four E2 scene conditions (`OOD_CONDITIONS`): `nominal` (`make_scene(seed)`),
   The share is a per-feature test only: it misses new combinations of in-range features, cannot see the obstacles beyond the 4 nearest (so `many` looks in range), checks only the first observation, and does not say whether the policy fails.
 - Saves:
   - `results/e2_scenes.png` and `results/e2_scenes.pdf`: test seed 10000 under the four conditions.
+
+### `python env_unicycle.py`
+
+A second robot and its scenes: a unicycle that cannot stop, and a wall with one or two narrow gaps between start and goal. A few seconds.
+
+- `unicycle_step(x, u)`: state (px, py, theta, v), input (a, omega) with |a| <= 2 m/s^2 and |omega| <= 1 rad/s, speed limited to 1-2 m/s. v' = clamp(v + a dt), theta' = theta + omega dt, and the position moves by (v + v') / 2 dt along the heading at mid-step, theta + omega dt / 2. `UNICYCLE` is the `Robot` with these limits and 200 steps per episode.
+- `make_gap_scene(seed)` returns a `GapScene`: a `Scene` with the initial heading `theta0`, the gaps `(x, y, width)` and the wall's `axis` (0 vertical, 1 horizontal). The robot starts at 1 m/s along `theta0`. The scene depends only on its seed. It is drawn with a vertical wall and the start on its left:
+  - wall at x in [4, 6] m; 1 or 2 gaps with centers in [1, 9] m, at least 3 m apart, 0.6-0.8 m wide between the round ends of the wall (a pair of centers that is too close is drawn again, so one and two gaps stay equally likely);
+  - the wall runs from -0.4 to 10.4 m; each segment between the gaps is one solid bar, 0.8 m thick with round ends of radius 0.4 m that touch the ends of the segment;
+  - start in [0.7, 2.0] x [1, 9] m, goal in [8.0, 9.3] x [1, 9] m;
+  - 2 or 3 extra circles of radius 0.4-0.8 m, fully inside the world (0.2 m from the border, as in `make_scene`), with their edge at least 0.6 m from start and goal, 1.0 m from the wall and 0.9 m from each other;
+  - then mirrored left-right and x and y swapped, each with probability 1/2; `theta0` is the direction to the goal plus up to +-0.5 rad.
+- `scene.obstacles` has rows (cx, cy, r, hx, hy): a core box with half sizes hx, hy around the center, grown by r on every side. A wall segment has r = 0.4 and its half length minus 0.4 along the wall, a circle hx = hy = 0. A point is inside where the distance to the core box is below r (plus the safety margin in the cost). The wall segments come first, then the extra circles, so obstacle 0 is not a blocker on the start-goal line as in `make_scene`; `hit` = `wall` still means the world border. The scenes of `make_scene` keep their rows (cx, cy, r).
+- `DistanceMap(scene)`: the length of the shortest path to the goal on a grid of 0.1 m, around the obstacles grown by the cost's safety margin (Dijkstra from the grid point nearest the goal, 8 neighbors). Blocked points then get their smallest neighbor plus the step length, layer by layer, so every value is finite. `map(p)` interpolates bilinearly at positions [..., 2] (clamped to the world), `map.descent(p)` is the unit vector of minus the gradient, `map.connected` says whether a path leads from the start to the goal. With 8 directions the lengths are up to 8% too long, which gives the level sets their corners. The map knows positions only: no heading, speed or turning radius.
+- `scene.dist` is this map, built once per scene (about 20 ms), so the cost uses W_G dist(p)^2 with the path length. With `use_map=False` (`dataclasses.replace(scene, use_map=False)`) it is None and the cost uses the straight-line distance. `make_gap_scene` draws the scene again if the map does not connect the start to the goal; none of the seeds checked (all test and tuning seeds, every fifth training seed) needed it.
+- For these scenes `encode_obs` returns the unicycle observation, which describes a wall segment by its nearest point (see `python obs.py`).
+- `rotate_gap_scene(scene)`: the scene and the initial heading turned by 90 degrees counter-clockwise, as `rotate_scene`; hx and hy swap.
+- Prints the dynamics checks: 10 steps at full acceleration from 1 m/s (1.75 m, 2 m/s) and 63 steps at 1 rad/s and 1 m/s, which end 0.017 m from the starting point because 63 steps turn 6.3 rad instead of 2 pi.
+- Prints the number of test scenes with two gaps (96 of 200), the range of the obstacle count (4-6) and of the gap widths (0.602-0.799 m), a wall check, and the outcome of alpha (N = 64, controller seed = scene seed) on seeds 40000-40003.
+- The wall check looks up `in_collision` every 0.01 m along the wall's center line: it must be true exactly outside the gaps (0 points differ), and the width of every opening must match the stored one (largest error 0.0097 m, below the step).
+- Saves:
+  - `results/e6_scenes.png`: seeds 40000-40003 with the level sets of the distance map (every 1 m), the initial heading (arrow) and alpha's trajectory on the map cost.
+
+### `python env_unicycle.py --expert`
+
+Alpha with N = 8, 16, 64 and 256 (`EXPERT_NS`) and the expert (N = 2048, 3 iterations) on the 50 tuning scenes (`E6_TUNE_SEEDS`) with the map cost, through `evaluate()`. About 1.5 minutes on the reference machine.
+
+- Prints per run the successes, collisions, timeouts, the mean cost of successes and the milliseconds per step, then for every timeout the smallest straight-line distance to the goal during the episode. For that it runs the timed-out episodes once more, which gives the same episodes.
+- Saves nothing.
+
+| Run | Success | Collision | Timeout | Mean cost |
+|---|---|---|---|---|
+| alpha N = 8 | 30 | 19 | 1 | 1872.5 |
+| alpha N = 16 | 40 | 6 | 4 | 2150.2 |
+| alpha N = 64 | 46 | 0 | 4 | 2019.2 |
+| alpha N = 256 | 48 | 0 | 2 | 2012.9 |
+| expert | 50 | 0 | 0 | 2044.4 |
+
+The mean costs are over different sets of successes, so they do not rank the runs.
 
 ### `python cost.py`
 
@@ -206,6 +253,17 @@ The observation that the learned policies receive. `encode_obs(state, scene)` re
 - Saves:
   - `results/obs_check.png`: two scenes with a dashed line from the start to each encoded obstacle, labeled with its slot number(s). The centers are decoded from the observation, so the figure checks the encoding itself. Left: scene 0 (3 obstacles, slot 4 repeats slot 3). Right: the first scene with 5 obstacles whose order by edge distance differs from the order by center distance (seed 18). There, the larger obstacle with the farther center takes slot 1, and the farthest obstacle gets no slot.
 
+#### Unicycle observation
+
+The unicycle has its own observation, `encode_unicycle(state, scene)`; `encode_obs` calls it when the scene's robot is the unicycle, so the controllers and the recorder use one function for both robots. It returns `UNICYCLE_OBS_DIM = 17` float32 numbers (names in `UNICYCLE_OBS_NAMES`), all vectors in the robot frame (x forward, y left):
+
+- `v`: the speed;
+- `gx, gy`: goal minus p;
+- `dx, dy`: the descent direction of the distance map at p, a unit vector; it always comes from the map, also when the cost uses the straight-line distance (`use_map=False`);
+- `o1x, o1y, o1r, ..., o4r`: the 4 nearest obstacles by edge distance, nearest first, as (nearest point of the core box minus p, r); for a circle the core is its center.
+
+It contains no position, no heading and no distance to the world border. The script also prints this observation for scene 40000 at its start and for the same scene turned by 90 degrees; the largest difference is 0.
+
 ### `python collect_data.py --symmetric`
 
 Multimodality check of the expert, run before any demonstrations are collected. `env.symmetric_scene()` is a hand-made scene that is exactly mirror-symmetric about y = 5: start (1, 5), goal (9, 5), a blocker of radius 1 at (5, 5) and two obstacles of radius 0.6 at (7, 8) and (7, 2). `symmetric_scene(offset)` shifts the blocker by `offset` in y, and both versions are checked against the same border, clearance and gap rules as random scenes. The expert runs on this scene with seeds 0-19. `passing_side` decides whether each path passed left (+1) or right (-1) of the blocker, from the sign of (goal - start) x (p - c) at the path point closest to the blocker center c.
@@ -228,8 +286,9 @@ Collects the demonstration dataset. The expert runs on the first `--episodes` tr
 
 Options:
 
-- `--episodes 1000`: number of training seeds, starting at 20000.
-- `--out demos.npz`: file name under `data/` (created if missing; `data/` is not tracked by git).
+- `--env {double_integrator, unicycle}`: the robot and its training scenes (default `double_integrator`, seeds 20000-20999; `unicycle`: gap scenes, seeds 50000-50999). `--symmetric` and `--inspect` accept only the double integrator.
+- `--episodes 1000`: number of training seeds, from the first one on.
+- `--out`: file name under `data/`, default `demos.npz`, or `demos_unicycle.npz` for the unicycle (`data/` is created if missing; `data/` is not tracked by git).
 
 Prints a progress line every 50 episodes (elapsed time and estimated time left), the dropped episodes by type, and a summary of the saved file.
 
@@ -251,6 +310,17 @@ Saves `data/<out>`, written with `np.savez_compressed`. The dataset is not in th
 Observations are normalized as `(obs - obs_mean) / obs_std`.
 
 `python collect_data.py --episodes 20 --out demos_small.npz` makes a small file (20 episodes, about 880 pairs) for quick tests of the training code.
+
+### `python collect_data.py --env unicycle`
+
+The same collection for the unicycle: the expert on the gap scenes of seeds 50000-50999 (`E6_TRAIN_SEEDS`), successes only, saved to `data/demos_unicycle.npz` (not in the repository). An episode takes about 1 s on the reference machine, so all 1000 take roughly 20 minutes. It keeps 989 of the 1000 episodes (48520 pairs, 49.1 steps on average, 8.8 MB); in the 471 kept scenes with two gaps the expert takes gap 0 in 235 and gap 1 in 236. The 11 dropped episodes are 9 timeouts (seeds 50004, 50069, 50149, 50207, 50227, 50239, 50414, 50612, 50954) and 2 collisions in the first 7 steps (50174, 50454). In 7 of the timeouts the robot passes the wall but misses the goal by 0.31-0.50 m and circles it. `--episodes` and `--out` work as above.
+
+The file has the fields of `data/demos.npz` with these differences: `obs`, `obs_mean` and `obs_std` have 17 numbers; `act` is (a, omega) in m/s^2 and rad/s; `state` is (px, py, theta, v); `act_scale` is [2.0, 1.0], one limit per input; and `side` is replaced by `gap` ([E] int32), the index in `scene.gaps` of the gap where the path crosses the wall's center line for the last time.
+
+With `--check` it records seeds 50000-50002 as `python collect_data.py --check` does and saves no data: `obs` is [T, 17], and the index of the gap passed is printed instead of the passing side.
+
+- Saves:
+  - `results/demo_chunks_unicycle.png` (with `--check`): the executed path of seed 50000, its initial heading and every 8th stored plan.
 
 ### `python collect_data.py --inspect`
 
@@ -298,7 +368,7 @@ A 2D toy with two modes, to see what flow matching does that MSE regression cann
 
 Checks the data loading and the training loop on `data/demos_small.npz` (make it first with `python collect_data.py --episodes 20 --out demos_small.npz`). Saves nothing.
 
-- `load_demos(path)`: observations z-scored with the stored `obs_mean` and `obs_std` [M, 18]; actions divided by `act_scale` and flattened row by row [M, 32] (u0x, u0y, u1x, u1y, ...).
+- `load_demos(path)`: observations z-scored with the stored `obs_mean` and `obs_std` [M, 18]; actions divided by `act_scale` (one number, or one per input) and flattened row by row [M, 32] (u0x, u0y, u1x, u1y, ...).
 - `split_episodes(episode, val_frac=0.05, seed=0)`: a seeded permutation of the episode ids; the first max(1, round(0.05 E)) episodes are held out, with all of their pairs.
 - `train(model, batch_loss, data, train_idx, val_idx, epochs)`: Adam (learning rate 1e-3, batch 256) with a cosine decay of the learning rate to 0 over all steps, the training pairs reshuffled every epoch. After every epoch, the validation loss is computed in eval mode with the same noise every time. The weights of the epoch with the lowest validation loss are kept and loaded back at the end. `batch_loss(model, obs, act, gen)` returns one loss per row; flow matching passes `flow_matching_loss`.
 - Prints the split (848 training pairs from 19 episodes, 32 validation pairs from 1 episode), the mean and standard deviation of the normalized training observations (about 0 and 1), the largest normalized |act| (1.000, the control limit), a log line for epoch 1 and every 10th, and the full history. Over 20 epochs the training loss falls from 1.34 to 1.04 and the validation loss from 1.35 to 1.07, in under a second.
@@ -320,7 +390,7 @@ Options:
 
 ### `python flow_policy.py --check-chunks`
 
-Offline check of the trained policy against the expert, without running any episode. The check is `check_chunks(policy, fig_name)` and works with any policy that has `chunks()`; `python bc_mse.py --check-chunks` runs the same check on the BC baseline. `load_policy(path)` builds a `FlowPolicy` from `checkpoints/flow.pt`. Its `chunks(obs, n, gen, n_steps=EULER_STEPS)` takes one raw observation [18], normalizes it, samples n chunks with `n_steps` Euler steps (default 10), clips them to [-1, 1], multiplies by `act_scale` and returns [n, 16, 2] in m/s^2.
+Offline check of the trained policy against the expert, without running any episode. The check is `check_chunks(policy, fig_name)` and works with any policy that has `chunks()`; `python bc_mse.py --check-chunks` runs the same check on the BC baseline. `load_policy(path)` builds a `FlowPolicy` from `checkpoints/flow.pt`. Its `chunks(obs, n, gen, n_steps=EULER_STEPS)` takes one raw observation [18], normalizes it, samples n chunks with `n_steps` Euler steps (default 10), clips them to [-1, 1], multiplies by `act_scale` (one number or one per input; stored as a tensor in new checkpoints, as a float in older ones, and both load) and returns [n, 16, 2] in m/s^2.
 
 - Takes 500 held-out pairs of `data/demos.npz` (from the checkpoint's 50 held-out episodes, seeded choice). For each, it rebuilds the scene, samples one chunk from the pair's observation, and rolls out both that chunk and the stored expert chunk from the stored state for 16 steps. It compares their `trajectory_cost` and whether each rollout collides (real collision check, no margin).
 - Prints:
@@ -357,11 +427,11 @@ The shared controller interface and factories. `controllers.py` defines the `Con
 
 - `alpha`: `make_alpha(N=256, seed=0, lam=1.0)`, Gaussian MPPI with the locked settings, only N and the seed changed; `lam` sets the temperature lambda for E3, and its default is the locked value.
 - `expert`: `make_expert(seed=0)`, the same MPPI with N = 2048 and 3 updates per step.
-- `beta`: `make_beta(seed=0, n_euler=EULER_STEPS)`, the flow policy of `checkpoints/flow.pt` used directly as a controller; `n_euler` is the number of Euler steps per chunk (default 10).
+- `beta`: `make_beta(seed=0, n_euler=EULER_STEPS, ckpt=FLOW_CHECKPOINT)`, the flow policy of `checkpoints/flow.pt` used directly as a controller; `n_euler` is the number of Euler steps per chunk (default 10) and `ckpt` the checkpoint file.
 - `bc`: `make_bc(seed=0)`, the BC baseline of `checkpoints/bc_mse.pt`.
-- `gamma`: `make_gamma(N=256, seed=0, frac=POLICY_FRACTION, lam=1.0, n_euler=EULER_STEPS)`, guided MPPI with K = round(frac * N) of its N samples from the flow policy; `lam` as for alpha, `n_euler` as for beta.
+- `gamma`: `make_gamma(N=256, seed=0, frac=POLICY_FRACTION, lam=1.0, n_euler=EULER_STEPS, ckpt=FLOW_CHECKPOINT)`, guided MPPI with K = round(frac * N) of its N samples from the flow policy; `lam` as for alpha, `n_euler` and `ckpt` as for beta.
 - `dial` (delta): `make_dial(N=256, seed=0, n_anneal=2, beta1=2.0, beta2=2.0)`, annealed Gaussian MPPI: the same N rollouts in total, split over `n_anneal` updates with decreasing noise.
-- `dial_gamma` (epsilon): `make_dial_gamma(...)`, the same arguments plus `frac=POLICY_FRACTION`: delta with round(frac * N / n_anneal) policy chunks in the first update.
+- `dial_gamma` (epsilon): `make_dial_gamma(...)`, the same arguments plus `frac=POLICY_FRACTION` and `ckpt=FLOW_CHECKPOINT`: delta with round(frac * N / n_anneal) policy chunks in the first update.
 
 `beta` and `bc` are `PolicyController(policy, seed, n_euler)` objects (`n_euler` is ignored for BC). At every control step `act(state)` encodes the observation, takes one chunk with `policy.chunks(obs, 1, gen)` and executes only its first action (the action horizon is 1: the policy plans 16 steps and replans at every step). Each controller owns a `torch.Generator` seeded with its seed, so an episode depends only on the scene and the seed. BC is deterministic, so its seed changes nothing. `get_policy(path)` loads a checkpoint as a `FlowPolicy` or `BCPolicy` according to its kind and caches it, so each file is read once per process.
 
@@ -404,6 +474,7 @@ Options:
 - `--seeds {test, tune}`: the 200 test scenes or the 20 tuning scenes (default `test`).
 - `--n-scenes 200`: evaluate on the first n scenes of the set (default all).
 - `--replay SEED`: rerun the single episode on scene SEED exactly as in the evaluation, print it step by step and save it as a GIF, instead of evaluating.
+- `--regression`: check that the code still gives the stored results, instead of evaluating (see below). The other options are ignored.
 
 The run is named `alpha_N<N>`, `gamma_N<N>`, `dial_N<N>_I<n_anneal>`, `dial_gamma_N<N>_I<n_anneal>`, `expert`, `beta` or `bc`, with the suffix `_tune` on the tuning scenes (e.g. `expert_tune`), so a tuning run never replaces a test-set result.
 
@@ -421,6 +492,12 @@ With `--replay SEED`:
 - Saves:
   - `results/replay/<run>_<SEED>.gif`: the episode in real time. MPPI frames are drawn like `results/mppi_episode.gif`. Frames of dial and dial_gamma show the last iteration's samples, all Gaussian. Gamma frames draw the policy samples in green and the Gaussian samples in blue, up to 64 of each with the five heaviest of each group darker, and the text box adds the step's policy weight share. Policy frames show the executed chunk rolled out from the current state and a text box with the step and the chunk's first action; for beta they also show 16 more chunks sampled from the same observation (not for gamma, whose frames show its own samples). These come from a separate generator and are drawn after the episode, so the replayed episode is the same as in the evaluation.
   - `results/replay/<run>_<SEED>_last10.png`: the last 9 control steps and the outcome frame side by side.
+
+With `--regression`:
+
+- Reruns alpha (N = 64), gamma (N = 64), beta, the expert and dial (N = 64, 2 iterations) on the first 20 test scenes and compares every episode with its row in `results/eval/alpha_N64.csv`, `gamma_N64.csv`, `beta.csv`, `expert.csv` and `results/e5/dial_N64_I2.csv`, which must exist, together with `checkpoints/flow.pt`.
+- Prints per run the number of episodes with the same outcome and number of steps, and the largest cost difference, with the new cost rounded to 4 decimals like the stored one. On the machine and PyTorch build that wrote the files, 20 of 20 and 0.0000 are expected.
+- Saves nothing.
 
 The expert collides in test scenes 10032 and 10097 because it approaches the wall faster than it can brake within its 1.6 s horizon; failed expert episodes are dropped from the demonstrations.
 
@@ -760,6 +837,7 @@ Every file in `results/` and the command that makes it:
 | File | Command |
 |---|---|
 | `scenes.png`, `scenes.pdf`, `pd_baseline.png` | `python env.py` |
+| `e6_scenes.png` | `python env_unicycle.py` |
 | `random_rollouts.png` | `python cost.py` |
 | `mppi_one_step.png`, `mppi_5_scenes.png`, `mppi_episode.gif` | `python mppi.py` |
 | `mppi_sweep.csv`, `mppi_sweep.png` | `python mppi.py --sweep --seeds 0 1 2` |
@@ -768,6 +846,7 @@ Every file in `results/` and the command that makes it:
 | `obs_check.png` | `python obs.py` |
 | `expert_symmetric.png` | `python collect_data.py --symmetric` |
 | `demo_chunks.png` | `python collect_data.py --check` |
+| `demo_chunks_unicycle.png` | `python collect_data.py --env unicycle --check` |
 | `fm_toy.png` | `python flow_policy.py --toy` |
 | `fm_training.png` | `python flow_policy.py` (or `--plot-only` after it) |
 | `fm_chunks.png` | `python flow_policy.py --check-chunks` (after `python flow_policy.py`) |

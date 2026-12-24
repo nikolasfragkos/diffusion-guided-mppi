@@ -13,7 +13,7 @@ import torch
 
 from controllers import CONTROLLERS, N_ANNEAL, Controller, PolicyController
 from cost import step_cost
-from env import RESULTS_DIR, TEST_SEEDS, TRAIN_SEEDS, TUNE_SEEDS, WORLD, Scene, make_scene, run_episode, scene_to_torch, setup_style
+from env import RESULTS_DIR, TEST_SEEDS, TRAIN_SEEDS, TUNE_SEEDS, WORLD, Scene, core_offset, make_scene, run_episode, scene_to_torch, setup_style
 from flow_policy import FlowPolicy
 from mppi import MPPIConfig
 from obs import encode_obs
@@ -31,6 +31,15 @@ SEED_SETS = {"test": TEST_SEEDS, "tune": TUNE_SEEDS}  # --seeds choices
 N_CONTROLLERS = ("alpha", "gamma", "dial", "dial_gamma")  # controllers that take --N
 ANNEAL_CONTROLLERS = ("dial", "dial_gamma")  # controllers that take --anneal
 
+REGRESSION_SCENES = 20  # --regression: first test scenes
+REGRESSION_RUNS = (  # --regression: controller, parameters, stored per-episode CSV
+    ("alpha", {"N": 64}, EVAL_DIR / "alpha_N64.csv"),
+    ("gamma", {"N": 64}, EVAL_DIR / "gamma_N64.csv"),
+    ("beta", {}, EVAL_DIR / "beta.csv"),
+    ("expert", {}, EVAL_DIR / "expert.csv"),
+    ("dial", {"N": 64, "n_anneal": 2}, RESULTS_DIR / "e5" / "dial_N64_I2.csv"),
+)
+
 
 def test_scenes() -> list[Scene]:
     """The fixed test set, one scene per seed in TEST_SEEDS"""
@@ -46,7 +55,7 @@ def collision_hit(r: dict[str, Any], scene: Scene) -> str:
     if not r["collision"]:
         return ""
     p = r["trajectory"][-1, :2]
-    inside = np.nonzero(((scene.obstacles[:, :2] - p) ** 2).sum(axis=1) < scene.obstacles[:, 2] ** 2)[0]  # as in_collision
+    inside = np.nonzero((core_offset(p, scene.obstacles) ** 2).sum(axis=1) < scene.obstacles[:, 2] ** 2)[0]  # as in_collision
     return str(int(inside[0])) if len(inside) else "wall"
 
 
@@ -55,7 +64,7 @@ def episode_cost(r: dict[str, Any], scene: Scene) -> float:
     st = scene_to_torch(scene)
     p = torch.as_tensor(r["trajectory"][1:, :2])
     u = torch.as_tensor(r["inputs"])
-    return step_cost(p, u, st.goal, st.obstacles).sum().item()
+    return step_cost(p, u, st.goal, st.obstacles, st.dist).sum().item()
 
 
 def evaluate(make: Callable[..., Controller], scenes: list[Scene], name: str, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -192,12 +201,25 @@ def save_run(rows: list[dict[str, Any]], run_name: str) -> dict[str, float]:
     return summary
 
 
+def regression() -> None:
+    """Rerun REGRESSION_RUNS on the first test scenes and compare every episode with its stored row; writes nothing"""
+    scenes = [make_scene(s) for s in TEST_SEEDS[:REGRESSION_SCENES]]
+    print(f"{'run':<12} {'equal outcome and steps':>24} {'max |cost - stored|':>20}")
+    for name, params, path in REGRESSION_RUNS:
+        with path.open(newline="") as f:
+            stored = {int(r["scene_seed"]): r for r in csv.DictReader(f)}
+        rows = evaluate(partial(CONTROLLERS[name], **params), scenes, name, params)
+        pairs = [(r, stored[r["scene_seed"]]) for r in rows]
+        n_equal = sum(r["outcome"] == s["outcome"] and r["steps"] == int(s["steps"]) for r, s in pairs)
+        max_diff = max(abs(_fmt(r["cost"]) - float(s["cost"])) for r, s in pairs)  # rounded as in the CSV
+        print(f"{path.stem:<12} {f'{n_equal} of {len(rows)}':>24} {max_diff:20.4f}")
+
+
 def print_episode(scene: Scene, r: dict[str, Any]) -> None:
     """Per step: speed, gaps to the nearest obstacle edge and wall, the control and, for MPPI, the ESS (and for guided
     MPPI the policy samples' total weight) of the plan made at x_t
     """
     X, U = r["trajectory"], r["inputs"]
-    c, rad = scene.obstacles[:, :2], scene.obstacles[:, 2]
     has_ess = "ess" in r["debug"][0]
     has_wp = "w_policy" in r["debug"][0]
     print(
@@ -206,9 +228,9 @@ def print_episode(scene: Scene, r: dict[str, Any]) -> None:
     )
     for t, x in enumerate(X):
         p = x[:2]
-        obs_gap = float(np.min(np.linalg.norm(c - p, axis=1) - rad))  # < 0 inside an obstacle
+        obs_gap = float(np.min(np.linalg.norm(core_offset(p, scene.obstacles), axis=1) - scene.obstacles[:, 2]))  # < 0 inside an obstacle
         wall_gap = float(min(p.min(), WORLD - p.max()))
-        line = f"{t:4d} {np.linalg.norm(x[2:]):6.2f} {obs_gap:8.3f} {wall_gap:8.3f}"
+        line = f"{t:4d} {scene.robot.speed(x):6.2f} {obs_gap:8.3f} {wall_gap:8.3f}"
         if t < len(U):
             line += f" {U[t, 0]:6.2f} {U[t, 1]:6.2f}"
             if has_ess:
@@ -260,6 +282,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seeds", choices=sorted(SEED_SETS), default="test", help="scene set (default test)")
     parser.add_argument("--n-scenes", type=int, default=None, help="first n scenes of the set (default all)")
     parser.add_argument("--replay", type=int, default=None, metavar="SEED", help="rerun one scene seed and save a GIF")
+    parser.add_argument(
+        "--regression", action="store_true",
+        help=f"rerun {len(REGRESSION_RUNS)} controllers on the first {REGRESSION_SCENES} test scenes against the stored CSVs, save nothing",
+    )
     args = parser.parse_args()
     if args.N is not None and args.controller not in N_CONTROLLERS:
         parser.error(f"--N applies to {', '.join(N_CONTROLLERS)} only")
@@ -275,6 +301,9 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.regression:
+        regression()
+        raise SystemExit
     if args.controller in N_CONTROLLERS:
         params = {"N": args.N if args.N is not None else MPPIConfig().N}
         run_name = f"{args.controller}_N{params['N']}"

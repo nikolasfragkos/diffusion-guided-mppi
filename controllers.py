@@ -17,7 +17,6 @@ from env import (
     FIGURE_SEEDS,
     PALETTE,
     PANEL_SIZE,
-    U_MAX,
     XLABEL,
     YLABEL,
     Scene,
@@ -104,9 +103,9 @@ class PolicyController:
         return chunk[0].numpy()
 
 
-def make_beta(seed: int = 0, n_euler: int = EULER_STEPS) -> PolicyController:
-    """Flow-matching policy (checkpoints/flow.pt), one chunk per step sampled with n_euler Euler steps"""
-    return PolicyController(get_policy(FLOW_CHECKPOINT), seed=seed, n_euler=n_euler)
+def make_beta(seed: int = 0, n_euler: int = EULER_STEPS, ckpt: Path = FLOW_CHECKPOINT) -> PolicyController:
+    """Flow-matching policy of checkpoint ckpt, one chunk per step sampled with n_euler Euler steps"""
+    return PolicyController(get_policy(ckpt), seed=seed, n_euler=n_euler)
 
 
 def make_bc(seed: int = 0) -> PolicyController:
@@ -169,11 +168,11 @@ class GuidedMPPI(MPPI):
         if K > 0:
             t0 = time.perf_counter()
             obs = encode_obs(x.cpu().numpy(), self.raw_scene)
-            parts.append(self.policy.chunks(obs, K, self.gen, n_steps=self.n_euler).to(self.device))  # [K, H, 2], already within U_MAX
+            parts.append(self.policy.chunks(obs, K, self.gen, n_steps=self.n_euler).to(self.device))  # [K, H, 2], already within the input limits
             if self.profile:
                 self.phase_s["policy"] += time.perf_counter() - t0
         eps = sigma * torch.randn(G, cfg.H, 2, generator=self.gen, device=self.device)
-        parts.append((self.U + eps).clamp(-U_MAX, U_MAX))
+        parts.append((self.U + eps).clamp(-self.u_max, self.u_max))
         return torch.cat(parts) if len(parts) > 1 else parts[0]  # policy samples first
 
     def _improve(self, x: torch.Tensor) -> None:
@@ -188,8 +187,8 @@ class GuidedMPPI(MPPI):
         """Costs S [N] and weights w [N] of the samples V from state x; fills debug"""
         cfg, st = self.cfg, self.scene
         t0 = time.perf_counter()
-        X = rollout(x, V)
-        S = trajectory_cost(X, V, st.goal, st.obstacles)
+        X = rollout(x, V, self.robot.step)
+        S = trajectory_cost(X, V, st.goal, st.obstacles, st.dist)
         if self.profile:
             self.phase_s["rollout"] += time.perf_counter() - t0
         # Plain exp(-S / lambda) weights: the base distribution is the sampling distribution itself
@@ -230,8 +229,8 @@ class RefinedGuidedMPPI(GuidedMPPI):
         for _ in range(self.n_refine):
             # Williams et al. 2018, Algorithms 1 and 2, around the picked sequence
             eps = cfg.sigma * torch.randn(cfg.N, cfg.H, 2, generator=self.gen, device=self.device)
-            V2 = (U + eps).clamp(-U_MAX, U_MAX)
-            S2 = trajectory_cost(rollout(x, V2), V2, st.goal, st.obstacles)
+            V2 = (U + eps).clamp(-self.u_max, self.u_max)
+            S2 = trajectory_cost(rollout(x, V2, self.robot.step), V2, st.goal, st.obstacles, st.dist)
             w2 = torch.softmax(-(S2 - S2.min()) / cfg.lam, dim=0)
             U = U + (w2[:, None, None] * (V2 - U)).sum(dim=0)
         self.U = U
@@ -289,11 +288,16 @@ class AnnealedMPPI(GuidedMPPI):
 
 
 def make_gamma(
-    N: int = 256, seed: int = 0, frac: float = POLICY_FRACTION, lam: float = 1.0, n_euler: int = EULER_STEPS
+    N: int = 256,
+    seed: int = 0,
+    frac: float = POLICY_FRACTION,
+    lam: float = 1.0,
+    n_euler: int = EULER_STEPS,
+    ckpt: Path = FLOW_CHECKPOINT,
 ) -> GuidedMPPI:
-    """MPPI with round(frac * N) of its N rollouts from the flow policy (checkpoints/flow.pt), the rest Gaussian"""
+    """MPPI with round(frac * N) of its N rollouts from the flow policy of checkpoint ckpt, the rest Gaussian"""
     cfg = MPPIConfig(N=N, seed=seed, lam=lam)
-    return GuidedMPPI(cfg, get_policy(FLOW_CHECKPOINT), round(frac * N), n_euler=n_euler)
+    return GuidedMPPI(cfg, get_policy(ckpt), round(frac * N), n_euler=n_euler)
 
 
 def make_gamma_refine(
@@ -318,10 +322,11 @@ def make_dial_gamma(
     beta1: float = BETA1,
     beta2: float = BETA2,
     frac: float = POLICY_FRACTION,
+    ckpt: Path = FLOW_CHECKPOINT,
 ) -> AnnealedMPPI:
-    """Epsilon: delta with the share frac of the first iteration's rollouts from the flow policy (checkpoints/flow.pt)"""
+    """Epsilon: delta with the share frac of the first iteration's rollouts from the flow policy of checkpoint ckpt"""
     cfg = MPPIConfig(N=N, seed=seed)
-    return AnnealedMPPI(cfg, n_anneal, beta1, beta2, get_policy(FLOW_CHECKPOINT), round(frac * N / n_anneal))
+    return AnnealedMPPI(cfg, n_anneal, beta1, beta2, get_policy(ckpt), round(frac * N / n_anneal))
 
 
 CONTROLLERS: dict[str, Callable[..., Controller]] = {

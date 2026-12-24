@@ -184,6 +184,7 @@ Every script, option, seed range and output file, and the order that reproduces 
 
 ```text
 env.py               scenes, dynamics, collision check, seed ranges, plot style
+env_unicycle.py      unicycle with a minimum speed and scenes with a wall and narrow gaps
 cost.py              shared step and trajectory cost
 mppi.py              Gaussian MPPI and the expert configuration
 obs.py               observation of the learned policies (18 numbers)

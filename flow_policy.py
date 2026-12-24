@@ -165,10 +165,10 @@ def check() -> None:
 
 
 def load_demos(path: Path) -> dict[str, Any]:
-    """Demonstrations with obs z-scored [M, 18] and act divided by act_scale and flattened row by row [M, 32]"""
+    """Demonstrations with obs z-scored [M, 18] and act divided by act_scale (scalar or [2]) and flattened row by row [M, 32]"""
     d = np.load(path)
     obs = (d["obs"] - d["obs_mean"]) / d["obs_std"]
-    act = d["act"].reshape(len(d["act"]), -1) / d["act_scale"]  # [u0x, u0y, u1x, u1y, ...]
+    act = (d["act"] / d["act_scale"]).reshape(len(d["act"]), -1)  # [u0x, u0y, u1x, u1y, ...]
     return {
         "obs": torch.as_tensor(obs, dtype=torch.float32),
         "act": torch.as_tensor(act, dtype=torch.float32),
@@ -176,7 +176,7 @@ def load_demos(path: Path) -> dict[str, Any]:
         "scene_seed": torch.as_tensor(d["scene_seed"], dtype=torch.int64),
         "obs_mean": torch.as_tensor(d["obs_mean"]),
         "obs_std": torch.as_tensor(d["obs_std"]),
-        "act_scale": float(d["act_scale"]),
+        "act_scale": torch.as_tensor(d["act_scale"], dtype=torch.float32),  # scalar or [2]
     }
 
 
@@ -298,7 +298,7 @@ def save_checkpoint(
             "config": config,
             "obs_mean": data["obs_mean"].clone(),
             "obs_std": data["obs_std"].clone(),
-            "act_scale": float(data["act_scale"]),
+            "act_scale": data["act_scale"].clone(),
             "H": H,
             "val_episodes": val_episodes.clone(),
             "history": {k: [float(v) for v in vals] for k, vals in history.items()},
@@ -331,7 +331,7 @@ class FlowPolicy:
         self.model = model.eval()
         self.obs_mean = ck["obs_mean"].float()
         self.obs_std = ck["obs_std"].float()
-        self.act_scale = float(ck["act_scale"])
+        self.act_scale = torch.as_tensor(ck["act_scale"], dtype=torch.float32)  # scalar or [2]; a float in older checkpoints
         self.horizon = int(ck["H"])
         self.info = {k: v for k, v in ck.items() if k != "state_dict"}  # config, history, held-out episodes, settings
 
@@ -340,7 +340,7 @@ class FlowPolicy:
         """n chunks [n, H, 2] in m/s^2 for one raw observation [18] from n_steps Euler steps, clipped to the control limits"""
         o = (torch.as_tensor(obs, dtype=torch.float32) - self.obs_mean) / self.obs_std
         a = sample(self.model, o.expand(n, -1), self.model.act_dim, n_steps, gen)
-        return (a.clamp(-1.0, 1.0) * self.act_scale).reshape(n, self.horizon, 2)
+        return a.clamp(-1.0, 1.0).reshape(n, self.horizon, 2) * self.act_scale
 
 
 def load_policy(path: Path = FLOW_CHECKPOINT) -> FlowPolicy:

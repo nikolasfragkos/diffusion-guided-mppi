@@ -55,7 +55,7 @@ class BCPolicy:
         self.model = model.eval()
         self.obs_mean = ck["obs_mean"].float()
         self.obs_std = ck["obs_std"].float()
-        self.act_scale = float(ck["act_scale"])
+        self.act_scale = torch.as_tensor(ck["act_scale"], dtype=torch.float32)  # as in FlowPolicy
         self.horizon = int(ck["H"])
         self.info = {k: v for k, v in ck.items() if k != "state_dict"}
 
@@ -64,7 +64,7 @@ class BCPolicy:
         """The single predicted chunk repeated n times [n, H, 2] in m/s^2, clipped to the control limits; gen is unused"""
         o = (torch.as_tensor(obs, dtype=torch.float32) - self.obs_mean) / self.obs_std
         a = self.model(o[None])  # [1, act_dim]
-        return (a.clamp(-1.0, 1.0) * self.act_scale).reshape(1, self.horizon, 2).repeat(n, 1, 1)
+        return (a.clamp(-1.0, 1.0).reshape(1, self.horizon, 2) * self.act_scale).repeat(n, 1, 1)
 
 
 def load_bc_policy(path: Path = BC_CHECKPOINT) -> BCPolicy:

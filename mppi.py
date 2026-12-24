@@ -19,10 +19,10 @@ from env import (
     PANEL_SIZE,
     RESULTS_DIR,
     TUNE_SEEDS,
-    U_MAX,
     WORLD,
     XLABEL,
     YLABEL,
+    Robot,
     Scene,
     add_legend,
     make_scene,
@@ -59,6 +59,8 @@ class MPPI:
         self.device = torch.device(device)
         self.gen = torch.Generator(device=self.device).manual_seed(cfg.seed)
         self.scene = None
+        self.robot: Robot | None = None
+        self.u_max: torch.Tensor | None = None  # [2] input limits of the scene's robot
         self.U = torch.zeros(cfg.H, 2, device=self.device)
         self.debug: dict[str, torch.Tensor] = {}
         self.profile = False  # True: add the seconds of each phase to phase_s
@@ -66,6 +68,8 @@ class MPPI:
 
     def reset(self, scene: Scene) -> None:
         self.scene = scene_to_torch(scene, self.device)
+        self.robot = scene.robot
+        self.u_max = torch.tensor(scene.robot.u_max, device=self.device)
         self.U = torch.zeros(self.cfg.H, 2, device=self.device)
         self.debug = {}
         self.phase_s = {"policy": 0.0, "rollout": 0.0}
@@ -74,11 +78,11 @@ class MPPI:
         cfg, st = self.cfg, self.scene
         # Williams et al. 2018, Algorithms 1 and 2
         eps = cfg.sigma * torch.randn(cfg.N, cfg.H, 2, generator=self.gen, device=self.device)
-        V = (self.U + eps).clamp(-U_MAX, U_MAX)
+        V = (self.U + eps).clamp(-self.u_max, self.u_max)
         eps = V - self.U  # noise actually applied
         t0 = time.perf_counter()
-        X = rollout(x, V)
-        S = trajectory_cost(X, V, st.goal, st.obstacles)
+        X = rollout(x, V, self.robot.step)
+        S = trajectory_cost(X, V, st.goal, st.obstacles, st.dist)
         if self.profile:
             self.phase_s["rollout"] += time.perf_counter() - t0
         w = torch.softmax(-(S - S.min()) / cfg.lam, dim=0)
@@ -247,7 +251,7 @@ def save_episode_gif(scene: Scene, r: dict, path: Path, extra: list[torch.Tensor
     traj = torch.as_tensor(r["trajectory"])
     frames = []
     for t, dbg in enumerate(r["debug"]):
-        X_plan = rollout(traj[t], dbg["plan"][None])[0]  # plan executed from x_t
+        X_plan = rollout(traj[t], dbg["plan"][None], scene.robot.step)[0]  # plan executed from x_t
         n_policy = int(dbg["n_policy"]) if "n_policy" in dbg else None
         if "ess" in dbg:
             text = f"step {t}\nESS {float(dbg['ess']):.1f}\nbest cost {dbg['S'].min().item():.1f}"
@@ -257,7 +261,7 @@ def save_episode_gif(scene: Scene, r: dict, path: Path, extra: list[torch.Tensor
         else:
             u0 = dbg["plan"][0]
             text = f"step {t}\n$u_0$ = ({u0[0]:+.2f}, {u0[1]:+.2f}) m/s$^2$"
-            X, w = (rollout(traj[t], extra[t]) if extra is not None else None), None
+            X, w = (rollout(traj[t], extra[t], scene.robot.step) if extra is not None else None), None
         if int(dbg.get("n_anneal", 1)) > 1:
             n_policy = None  # annealed MPPI: X is the last iteration, all Gaussian
         frames.append(_render_frame(scene, traj[: t + 1], text, X, w, X_plan, n_policy=n_policy))

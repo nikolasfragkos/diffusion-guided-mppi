@@ -1,6 +1,7 @@
 """Step cost shared by all controllers: goal distance, control effort and collision penalty"""
 
 import time
+from typing import Callable
 
 import torch
 
@@ -27,17 +28,24 @@ COLLISION_PENALTY = 1000.0  # per colliding step
 SAFETY_MARGIN = 0.15  # m, obstacle inflation used only inside the cost
 
 
-def step_cost(p: torch.Tensor, u: torch.Tensor, goal: torch.Tensor, obstacles: torch.Tensor) -> torch.Tensor:
-    """Cost of [..., 2] positions and [..., 2] controls, returned as [...]"""
-    goal_term = W_G * ((p - goal) ** 2).sum(dim=-1)
+Dist = Callable[[torch.Tensor], torch.Tensor]  # positions [..., 2] -> distance to the goal [...], m
+
+
+def step_cost(
+    p: torch.Tensor, u: torch.Tensor, goal: torch.Tensor, obstacles: torch.Tensor, dist: Dist | None = None
+) -> torch.Tensor:
+    """Cost of [..., 2] positions and [..., 2] controls, returned as [...]; dist replaces the straight-line distance to goal"""
+    goal_term = W_G * (((p - goal) ** 2).sum(dim=-1) if dist is None else dist(p) ** 2)
     effort_term = W_U * (u**2).sum(dim=-1)
     hit = in_collision(p, obstacles, margin=SAFETY_MARGIN).to(p.dtype)
     return goal_term + effort_term + COLLISION_PENALTY * hit
 
 
-def trajectory_cost(X: torch.Tensor, U: torch.Tensor, goal: torch.Tensor, obstacles: torch.Tensor) -> torch.Tensor:
+def trajectory_cost(
+    X: torch.Tensor, U: torch.Tensor, goal: torch.Tensor, obstacles: torch.Tensor, dist: Dist | None = None
+) -> torch.Tensor:
     """Total cost [N] of states [N, H+1, 4] and controls [N, H, 2], pairing u_t with x_{t+1}"""
-    return step_cost(X[:, 1:, :2], U, goal, obstacles).sum(dim=1)
+    return step_cost(X[:, 1:, :2], U, goal, obstacles, dist).sum(dim=1)
 
 
 def benchmark(seed: int = 0, n_warmup: int = 5, n_runs: int = 50) -> None:

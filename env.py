@@ -4,14 +4,14 @@ import argparse
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import matplotlib as mpl
 import numpy as np
 import torch
 from matplotlib.axes import Axes
 from matplotlib.lines import Line2D
-from matplotlib.patches import Circle
+from matplotlib.patches import Circle, Polygon
 
 DT = 0.1  # s
 U_MAX = 2.0  # m/s^2, per axis
@@ -39,12 +39,18 @@ TUNE_SEEDS = range(1000, 1020)  # lambda and sigma tuning
 TEST_SEEDS = range(10_000, 10_200)  # final evaluation, never tuned on
 TRAIN_SEEDS = range(20_000, 21_000)  # training demonstrations
 E3_SEEDS = range(30_000, 30_210)  # E3 controller seeds only, its scenes come from an offset
+E6_TEST_SEEDS = range(40_000, 40_200)  # E6 gap scenes: final evaluation, never tuned on
+E6_TRAIN_SEEDS = range(50_000, 51_000)  # E6 training demonstrations
+E6_TUNE_SEEDS = range(60_000, 60_050)  # E6 tuning
 SEED_RANGES = {
     "FIGURE_SEEDS": FIGURE_SEEDS,
     "TUNE_SEEDS": TUNE_SEEDS,
     "TEST_SEEDS": TEST_SEEDS,
     "TRAIN_SEEDS": TRAIN_SEEDS,
     "E3_SEEDS": E3_SEEDS,
+    "E6_TEST_SEEDS": E6_TEST_SEEDS,
+    "E6_TRAIN_SEEDS": E6_TRAIN_SEEDS,
+    "E6_TUNE_SEEDS": E6_TUNE_SEEDS,
 }
 
 
@@ -80,6 +86,7 @@ COLOR_SAMPLE = "#8c8c8c"  # Gaussian MPPI samples
 CMAP_DENSITY = "viridis"  # 2D histograms of visited positions
 FRAME_WIDTH = 0.6  # pt, axes frame, ticks and legend box
 TICK_STEP = 2.0  # m
+HEADING_LENGTH = 1.0  # m, arrow of the initial heading
 XLABEL = "$x$ (m)"
 YLABEL = "$y$ (m)"
 PANEL_SIZE = 3.0  # in, side of one scene panel
@@ -122,14 +129,38 @@ STYLE_RC = {
 }
 
 
+@dataclass(frozen=True)
+class Robot:
+    """Dynamics, input limits and episode length of one robot; positions are the first two states"""
+
+    name: str
+    step: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]  # ([N, 4] states, [N, 2] inputs) -> [N, 4]
+    u_max: tuple[float, float]  # limit of each input
+    max_steps: int  # episode length, steps
+    speed: Callable[[np.ndarray], float]  # state [4] -> m/s
+
+
 @dataclass
 class Scene:
     """Start, goal and obstacles of one episode; the robot starts at rest at start"""
 
     start: np.ndarray  # [2] position, m
     goal: np.ndarray  # [2] position, m
-    obstacles: np.ndarray  # [M, 3] rows (cx, cy, r), m
+    obstacles: np.ndarray  # [M, 3] rows (cx, cy, r), or [M, 5] rows (cx, cy, r, hx, hy) with a core box of half sizes hx, hy, m
     seed: int
+
+    @property
+    def robot(self) -> Robot:
+        return DOUBLE_INTEGRATOR
+
+    @property
+    def dist(self) -> Callable[[torch.Tensor], torch.Tensor] | None:
+        """Distance to the goal [..., 2] -> [...] used by the cost; None: straight-line distance"""
+        return None
+
+    def initial_state(self) -> np.ndarray:
+        """[4] state at rest at start"""
+        return np.concatenate([self.start, np.zeros(2)])
 
 
 def _valid_obstacle(
@@ -209,10 +240,11 @@ def symmetric_scene(offset: float = 0.0) -> Scene:
 class SceneTensors:
     """A scene as float32 tensors on one device"""
 
-    x0: torch.Tensor  # [4] initial state, at rest at start
+    x0: torch.Tensor  # [4] initial state
     start: torch.Tensor  # [2]
     goal: torch.Tensor  # [2]
-    obstacles: torch.Tensor  # [M, 3] rows (cx, cy, r)
+    obstacles: torch.Tensor  # [M, 3] or [M, 5], as Scene.obstacles
+    dist: Callable[[torch.Tensor], torch.Tensor] | None = None  # as Scene.dist
 
 
 def scene_to_torch(scene: Scene, device: torch.device | str = "cpu") -> SceneTensors:
@@ -220,8 +252,13 @@ def scene_to_torch(scene: Scene, device: torch.device | str = "cpu") -> SceneTen
     def as_t(a: np.ndarray) -> torch.Tensor:
         return torch.as_tensor(a, dtype=torch.float32, device=device)
 
-    x0 = np.concatenate([scene.start, np.zeros(2)])
-    return SceneTensors(x0=as_t(x0), start=as_t(scene.start), goal=as_t(scene.goal), obstacles=as_t(scene.obstacles))
+    return SceneTensors(
+        x0=as_t(scene.initial_state()),
+        start=as_t(scene.start),
+        goal=as_t(scene.goal),
+        obstacles=as_t(scene.obstacles),
+        dist=scene.dist,
+    )
 
 
 def step(x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
@@ -234,13 +271,22 @@ def step(x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
     return torch.cat([p_next, v_next], dim=1)
 
 
-def rollout(x0: torch.Tensor, U: torch.Tensor) -> torch.Tensor:
-    """Simulate [N, H, 2] control sequences from x0 ([4] or [N, 4]) and return states [N, H+1, 4]"""
+def _double_integrator_speed(x: np.ndarray) -> float:
+    return float(np.linalg.norm(x[2:]))
+
+
+DOUBLE_INTEGRATOR = Robot("double integrator", step, (U_MAX, U_MAX), MAX_STEPS, _double_integrator_speed)
+
+
+def rollout(
+    x0: torch.Tensor, U: torch.Tensor, step_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = step
+) -> torch.Tensor:
+    """Simulate [N, H, 2] control sequences from x0 ([4] or [N, 4]) with step_fn and return states [N, H+1, 4]"""
     n, horizon, _ = U.shape
     x = x0.expand(n, -1)  # [4] or [N, 4] -> [N, 4], no copy
     states = [x]
     for k in range(horizon):
-        x = step(x, U[:, k])
+        x = step_fn(x, U[:, k])
         states.append(x)
     return torch.stack(states, dim=1)
 
@@ -250,10 +296,18 @@ def in_collision(p: torch.Tensor, obstacles: torch.Tensor, margin: float = 0.0) 
     centers = obstacles[:, :2]  # [M, 2]
     radii = obstacles[:, 2] + margin  # [M]
     diff = p.unsqueeze(-2) - centers  # [..., 1, 2] - [M, 2] -> [..., M, 2]
+    if obstacles.shape[1] == 5:
+        diff = (diff.abs() - obstacles[:, 3:]).clamp(min=0.0)  # offset from the core box, 0 inside it
     dist2 = (diff**2).sum(dim=-1)  # [..., M]
     hit = (dist2 < radii**2).any(dim=-1)  # [...]
     outside = ((p < 0.0) | (p > WORLD)).any(dim=-1)  # [...]
     return hit | outside
+
+
+def core_offset(p: np.ndarray, obstacles: np.ndarray) -> np.ndarray:
+    """[M, 2] per-axis distance of a point [2] from each obstacle's core (center or box), as in in_collision; edge distance = norm - r"""
+    q = np.abs(p - obstacles[:, :2])
+    return np.maximum(q - obstacles[:, 3:], 0.0) if obstacles.shape[1] == 5 else q
 
 
 def pd_control(x: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
@@ -284,16 +338,18 @@ def run_pd(scene: Scene, device: torch.device | str = "cpu") -> tuple[torch.Tens
 def run_episode(controller: Any, scene: Scene, record: bool = False) -> dict[str, Any]:
     """Run a controller with reset(scene) and act(state) -> u in closed loop until success, collision or timeout"""
     st = scene_to_torch(scene)
+    robot = scene.robot
+    u_max = torch.tensor(robot.u_max)
     controller.reset(scene)
     x = st.x0
     traj, inputs, ess, ms, debug = [x], [], [], [], []
     collision = success = False
-    for _ in range(MAX_STEPS):
+    for _ in range(robot.max_steps):
         t0 = time.perf_counter()
         u = controller.act(x.numpy())
         ms.append(1e3 * (time.perf_counter() - t0))
-        u = torch.as_tensor(u, dtype=torch.float32).clamp(-U_MAX, U_MAX)
-        x = step(x[None], u[None])[0]
+        u = torch.as_tensor(u, dtype=torch.float32).clamp(-u_max, u_max)
+        x = robot.step(x[None], u[None])[0]
         traj.append(x)
         inputs.append(u)
 
@@ -332,12 +388,19 @@ def setup_style() -> None:
     mpl.rcParams.update(STYLE_RC)
 
 
+def _bar_outline(center: np.ndarray, r: float, half: np.ndarray) -> np.ndarray:
+    """[K, 2] outline of a core box with half sizes half [2], grown by r on every side"""
+    angle = np.linspace(0.0, 2.0 * np.pi, 201)[:-1]
+    arc = np.column_stack([np.cos(angle), np.sin(angle)])
+    return center + np.where(arc >= 0.0, half, -half) + r * arc  # one quarter circle around each corner of the box
+
+
 def plot_scene(ax: Axes, scene: Scene) -> None:
     """Draw obstacles, straight start->goal line, start and goal on ax; the axes frame is the world border"""
-    for cx, cy, r in scene.obstacles:
-        ax.add_patch(
-            Circle((cx, cy), r, facecolor=COLOR_OBSTACLE, edgecolor=COLOR_OBSTACLE_EDGE, linewidth=0.6, zorder=2)
-        )
+    style = {"facecolor": COLOR_OBSTACLE, "edgecolor": COLOR_OBSTACLE_EDGE, "linewidth": 0.6, "zorder": 2}
+    for row in scene.obstacles:
+        center, r, half = row[:2], row[2], row[3:]  # half is empty for rows (cx, cy, r)
+        ax.add_patch(Polygon(_bar_outline(center, r, half), **style) if np.any(half > 0) else Circle(center, r, **style))
     ax.plot(
         *np.stack([scene.start, scene.goal]).T,
         linestyle=":", linewidth=1.0, color=COLOR_LINE, zorder=1.5, label="start-goal line",
