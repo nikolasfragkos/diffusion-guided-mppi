@@ -50,7 +50,7 @@ On the mirror-symmetric scene, 46 of 50 flow-policy chunks from the start end ab
 
 ## Results
 
-(α) Gaussian MPPI, (β) flow policy alone, (γ) guided MPPI with half of its samples from the policy. All rows use the same 200 test scenes, which were never used for tuning; every episode gets a fresh controller seeded by its scene seed. Times are per control step on an AMD Ryzen 5 5500U, CPU only, with PyTorch's default threads (E4 times one thread).
+(α) Gaussian MPPI, (β) flow policy alone, (γ) guided MPPI with half of its samples from the policy, (δ) annealed Gaussian MPPI, (ε) annealed MPPI with policy samples in its first iteration (E5). All rows use the same 200 test scenes, which were never used for tuning; every episode gets a fresh controller seeded by its scene seed. Times are per control step on an AMD Ryzen 5 5500U, CPU only, with PyTorch's default threads (E4 times one thread).
 
 | Controller | Success | Mean cost of successes | ms per control step |
 |---|---|---|---|
@@ -59,9 +59,11 @@ On the mirror-symmetric scene, 46 of 50 flow-policy chunks from the start end ab
 | Behavior cloning (MSE) | 23.0% | 2568.9 ± 240.7 | 0.24 |
 | (γ) guided MPPI, N = 64 | 100% | 1218.9 ± 23.8 | 3.41 |
 | (γ) guided MPPI, N = 256 | 100% | 1182.6 ± 18.7 | 7.49 |
+| (δ) annealed MPPI, N = 256 in 2 iterations | 100% | 1226.2 ± 19.3 | 1.98 † |
+| (ε) annealed MPPI with the policy, N = 256 in 2 iterations | 100% | 1198.6 ± 21.2 | 6.22 † |
 | Expert MPPI, 2048 samples × 3 iterations | 99.0% | 1164.9 ± 18.3 | 11.78 |
 
-Cost is the mean ± standard error over successful episodes only; for (β) and BC it covers 13.5% and 23.0% of the scenes and is not comparable with the other rows.
+Cost is the mean ± standard error over successful episodes only; for (β) and BC it covers 13.5% and 23.0% of the scenes and is not comparable with the other rows. † Median on one thread, from E4, where (α) and (γ) with N = 256 take 1.23 and 8.21 ms.
 
 ### E1: sample efficiency
 
@@ -104,14 +106,24 @@ Median time per control step on one CPU thread, against the success and cost on 
 
 <p align="center"><img src="results/e4_pareto.png" width="860" alt="E4: success and cost against milliseconds per control step"></p>
 
-- Who wins: at 2 ms it is about a tie (best (γ) − (α), paired: −13.1 ± 11.8). At 5, 10 and 20 ms (γ) with N = 256 and 5 Euler steps (4.94 ms) is cheaper than the largest (α) that fits, by 30.8 ± 4.2, 22.7 ± 4.5 and 22.7 ± 4.5. At 20 ms the expert (14.2 ms) also fits and has the lowest mean cost, with 99.0% success.
-- Where (γ)'s time goes: the policy takes 74% of the step at N = 64 and 83% at N = 256 with 10 Euler steps ([results/e4_phases.png](results/e4_phases.png)), while (α) spends 87-92% on rollouts and their cost. (γ) with N = 64 and 10 steps matches (α) with N = 1024 but takes 3.77 against 2.74 ms.
-- Fewer Euler steps: at N = 256, 5 steps instead of 10 cut the time from 8.18 to 4.94 ms at the same cost (+1.1 ± 5.7, paired); 2 steps take 2.99 ms and cost 16.3 ± 6.3 more, still 24.4 ± 4.0 less than (α) with N = 1024 (2.74 ms).
+- Who wins: at 2 ms it is about a tie (best (γ) − (α), paired: −13.1 ± 11.8). At 5, 10 and 20 ms (γ) with N = 256 and 5 Euler steps (4.93 ms) is cheaper than the largest (α) that fits, by 30.8 ± 4.2, 22.7 ± 4.5 and 22.7 ± 4.5. At 20 ms the expert (14.2 ms) also fits and has the lowest mean cost, with 99.0% success.
+- Where (γ)'s time goes: the policy takes 74% of the step at N = 64 and 83% at N = 256 with 10 Euler steps ([results/e4_phases.png](results/e4_phases.png)), while (α) spends 87-92% on rollouts and their cost. (γ) with N = 64 and 10 steps matches (α) with N = 1024 but takes 3.78 against 2.73 ms.
+- Fewer Euler steps: at N = 256, 5 steps instead of 10 cut the time from 8.21 to 4.93 ms at the same cost (+1.1 ± 5.7, paired); 2 steps take 2.98 ms and cost 16.3 ± 6.3 more, still 24.4 ± 4.0 less than (α) with N = 1024 (2.73 ms).
+
+### E5: annealed MPPI
+
+Can a better sampler without learning replace the policy? (δ) splits the same N rollouts over I updates per control step, each around the previous result and with less noise (Xue et al. 2024); (ε) also draws half of the first update's samples from the policy.
+
+<p align="center"><img src="results/e5_dial.png" width="860" alt="E5: paired cost at equal N, cost against time, and success on shifted scenes"></p>
+
+- Learning or annealing at equal N: learning. With N = 64, (γ) is cheaper than (α) by 113.3 ± 15.6 and (δ) with I = 2 by 35.5 ± 9.9; with N = 256, by 77.7 ± 7.4 and 34.1 ± 6.4 (paired). Two updates with constant noise do about as well as (δ), so its gain comes mostly from iterating. Combining both does not add up: (ε) costs 30.5 ± 8.8 more than (γ) at N = 64 and collides in 5 of 200 scenes, (γ) in none.
+- At equal time the advantage of learning mostly disappears, because Gaussian samples are cheap. Near 5 ms, (γ) with N = 256 and 5 Euler steps is cheaper than (δ) with N = 1024 and I = 4 by only 15.1 ± 10.7. With N = 4096 and I = 4 (10.98 ms), (δ) is cheaper than (γ) with N = 256 (8.21 ms) by 15.2 ± 6.4 and level with the expert (14.2 ms; −3.2 ± 5.2), with 99.0% success against 100% for (γ).
+- On the rotated scenes with N = 64 and I = 2, (δ) succeeds on 99.5% and (ε) on 98.5%, against 96.5% for (γ), whose failures include 2 stalls near the goal; neither (δ) nor (ε) times out. The 95% intervals of (γ) and (ε) overlap. (ε) keeps (γ)'s cost there (+1.8 ± 18.5), and (δ) costs 24.4 ± 10.2 more than (γ).
 
 ## Findings and limitations
 
 - The policy alone fails even on scenes like its training data: 13.5% success for (β) and 23.0% for BC on the test scenes, nearly all collisions around steps 14-21 at about 3.6 m/s, and the same on training scenes. Small action errors compound (Ross et al. 2011); inside MPPI the same policy succeeds on all 200 test scenes.
-- Guided MPPI needs 2.6-4.8 times the CPU time per step of Gaussian MPPI at the same N (3.2-9.5 times on one thread), because every policy sample is a 10-step Euler integration. At equal time it only ties with Gaussian MPPI at N = 64 (3.77 ms) and is cheaper from N = 128 on (5.24 ms), even than (α) with N = 8192 (21.2 ms, by 11.1 ± 5.0); with 2 Euler steps the advantage starts at about 3 ms.
+- Guided MPPI needs 2.6-4.8 times the CPU time per step of Gaussian MPPI at the same N (3.2-9.9 times on one thread), because every policy sample is a 10-step Euler integration. At equal time it only ties with Gaussian MPPI at N = 64 (3.78 ms) and is cheaper from N = 128 on (5.22 ms), even than (α) with N = 8192 (21.1 ms, by 11.1 ± 5.0); with 2 Euler steps the advantage starts at about 3 ms.
 - At very small N the policy can mislead the controller: with N = 8, (γ) succeeds on 90.5% of the test scenes against 96.0% for (α). In scene 10011 the policy's chunks build up speed (3.6 m/s at the impact, against at most 2.4 m/s for (α)) until, from step 20, none of the 8 samples is collision-free.
 - (γ) can stall near the goal on shifted scenes: in rotated scene 10032 the robot stops 0.343 m from the goal (success radius 0.3 m) from step 44 on. The policy chunks propose to hold still, take 95% of the weight and differ in cost by about 0.5-0.9, below λ = 1; (α) succeeds on the same scene in 54 steps.
 - With flat weights (λ = 10 and 100) (γ) follows the majority of the policy's chunks rather than the cheaper side (94.8% and 98.1% left passes in E3), and pick and refine, which avoids averaging, costs more than (γ) (+5.4 ± 1.1 with 1 refinement iteration, +6.0 ± 1.1 with 2).
@@ -164,6 +176,7 @@ Then, from the repository root with the environment active, in this order (times
 | E4, fewer Euler steps | `python experiments/e4_timing.py --euler` | about 2.7 min |
 | E4, large N for Gaussian MPPI | `python evaluate.py --N 2048`, then with `--N 4096` and `--N 8192` | - |
 | E4, comparison and figures | `python experiments/e4_timing.py --report` | a few seconds |
+| E5 | `python experiments/e5_dial.py` | - |
 
 Every script, option, seed range and output file, and the order that reproduces every result in `results/`, are in [instructions.md](instructions.md).
 
@@ -177,9 +190,9 @@ obs.py               observation of the learned policies (18 numbers)
 collect_data.py      expert demonstrations -> data/demos.npz
 flow_policy.py       conditional flow matching: network, training, FlowPolicy
 bc_mse.py            behavior-cloning baseline (MSE)
-controllers.py       controller interface and the alpha, beta, gamma, BC and expert factories
+controllers.py       controller interface and the factories of alpha to epsilon, BC and the expert
 evaluate.py          test-set evaluation and episode replays
-experiments/         e1_samples.py, e2_ood.py, e3_modes.py, e4_timing.py
+experiments/         e1_samples.py, e2_ood.py, e3_modes.py, e4_timing.py, e5_dial.py
 results/             figures, GIFs and CSV files
 instructions.md      every script, option, seed range and output file
 requirements.txt     Python dependencies

@@ -88,9 +88,18 @@ python evaluate.py --controller alpha --N 2048
 python evaluate.py --controller alpha --N 4096
 python evaluate.py --controller alpha --N 8192
 python experiments/e4_timing.py --report
+# E5
+python experiments/e5_dial.py --tune
+python experiments/e5_dial.py
+# Close every other application before the next line
+python experiments/e4_timing.py
+python experiments/e4_timing.py --report
+python experiments/e5_dial.py --plot-only
+python experiments/e5_dial.py --gifs
+python experiments/e5_dial.py --modes
 ```
 
-The long steps on the reference machine (AMD Ryzen 5 5500U, CPU only): `python collect_data.py` about 7.8 minutes, `python flow_policy.py` about 1.9 minutes, `python bc_mse.py` about 2.0 minutes, `python experiments/e1_samples.py` about 2 minutes for alpha and `--controllers gamma` about 6 minutes, `python experiments/e1_samples.py --split` about 1 minute, `python experiments/e2_ood.py` about 9 minutes, `python experiments/e4_timing.py` about 4 minutes and `--euler` about 2.7 minutes, `python env.py --ood` about 33 s and `python flow_policy.py --toy` about 14 s. The `--plot-only` lines only redraw from the CSV files; `python experiments/e1_samples.py --plot-only` and `python evaluate.py --controller gamma --N 256` repeat results that later or earlier lines also write, and give the same files.
+The long steps on the reference machine (AMD Ryzen 5 5500U, CPU only): `python collect_data.py` about 7.8 minutes, `python flow_policy.py` about 1.9 minutes, `python bc_mse.py` about 2.0 minutes, `python experiments/e1_samples.py` about 2 minutes for alpha and `--controllers gamma` about 6 minutes, `python experiments/e1_samples.py --split` about 1 minute, `python experiments/e2_ood.py` about 9 minutes, `python experiments/e4_timing.py` about 4 minutes and `--euler` about 2.7 minutes, `python experiments/e5_dial.py --tune` about 1.5 minutes and `--modes` about 1 minute, `python env.py --ood` about 33 s and `python flow_policy.py --toy` about 14 s. The `--plot-only` lines only redraw from the CSV files; `python experiments/e1_samples.py --plot-only` and `python evaluate.py --controller gamma --N 256` repeat results that later or earlier lines also write, and give the same files. The second `python experiments/e4_timing.py`, under E5, repeats the first with the same controllers, delta and epsilon included; `--report` and `--plot-only` after it bring the E4 and E5 figures in line with the last timing.
 
 Every run is seeded: scenes by their seed, controllers by the scene seed (E3: by `E3_SEEDS`), and data splits, network weights, training noise and sampled chunks by fixed generator seeds. On the same machine and PyTorch build the commands reproduce the same numbers, except the milliseconds per control step; other hardware can differ in the last floating-point digits.
 
@@ -351,6 +360,8 @@ The shared controller interface and factories. `controllers.py` defines the `Con
 - `beta`: `make_beta(seed=0, n_euler=EULER_STEPS)`, the flow policy of `checkpoints/flow.pt` used directly as a controller; `n_euler` is the number of Euler steps per chunk (default 10).
 - `bc`: `make_bc(seed=0)`, the BC baseline of `checkpoints/bc_mse.pt`.
 - `gamma`: `make_gamma(N=256, seed=0, frac=POLICY_FRACTION, lam=1.0, n_euler=EULER_STEPS)`, guided MPPI with K = round(frac * N) of its N samples from the flow policy; `lam` as for alpha, `n_euler` as for beta.
+- `dial` (delta): `make_dial(N=256, seed=0, n_anneal=2, beta1=2.0, beta2=2.0)`, annealed Gaussian MPPI: the same N rollouts in total, split over `n_anneal` updates with decreasing noise.
+- `dial_gamma` (epsilon): `make_dial_gamma(...)`, the same arguments plus `frac=POLICY_FRACTION`: delta with round(frac * N / n_anneal) policy chunks in the first update.
 
 `beta` and `bc` are `PolicyController(policy, seed, n_euler)` objects (`n_euler` is ignored for BC). At every control step `act(state)` encodes the observation, takes one chunk with `policy.chunks(obs, 1, gen)` and executes only its first action (the action horizon is 1: the policy plans 16 steps and replans at every step). Each controller owns a `torch.Generator` seeded with its seed, so an episode depends only on the scene and the seed. BC is deterministic, so its seed changes nothing. `get_policy(path)` loads a checkpoint as a `FlowPolicy` or `BCPolicy` according to its kind and caches it, so each file is read once per process.
 
@@ -359,13 +370,16 @@ The shared controller interface and factories. `controllers.py` defines the `Con
 - K = N/2 = 128 policy chunks, `policy.chunks(obs, K, gen)` from the current observation, drawn with the controller's own generator;
 - N - K = 128 Gaussian samples around the previous (warm-started) plan U, clamped to the control limits, exactly as in alpha.
 
-The rest of the update is alpha's, unchanged: each sample's cost S_k, weights w_k proportional to exp(-S_k / lambda), and U <- U + sum_k w_k (V_k - U), which equals the weighted average sum_k w_k V_k of the sampled sequences. The weights need no density of the flow policy, because the base distribution of the update is taken to be the sampling distribution itself, as with alpha = 1 in Williams et al. 2018, Sec. III-D2, here extended to the policy-Gaussian mixture. A policy chunk that hits an obstacle pays the collision penalty and gets practically zero weight, so the cost filters the policy's mistakes. Besides MPPI's `X`, `S`, `w` and `ess`, the debug of each update holds `n_policy` (K), `w_policy` (the total weight of the K policy samples) and `best_policy` (1 if the cheapest sample is a policy sample); the properties `mean_w_policy` and `mean_best_policy` give their means over the episode. With `n_policy = 0` no policy call is made and the Gaussian draw is the same as alpha's, so the controller reproduces alpha bit for bit. Guided MPPI runs on the CPU, like the flow policy. Internally, `_sample(x)` draws the N sequences (the K chunks first, then the Gaussian ones) and `_score(x, V)` computes the rollouts, costs, weights, the debug values and the running sums, so subclasses can reuse both.
+The rest of the update is alpha's, unchanged: each sample's cost S_k, weights w_k proportional to exp(-S_k / lambda), and U <- U + sum_k w_k (V_k - U), which equals the weighted average sum_k w_k V_k of the sampled sequences. The weights need no density of the flow policy, because the base distribution of the update is taken to be the sampling distribution itself, as with alpha = 1 in Williams et al. 2018, Sec. III-D2, here extended to the policy-Gaussian mixture. A policy chunk that hits an obstacle pays the collision penalty and gets practically zero weight, so the cost filters the policy's mistakes. Besides MPPI's `X`, `S`, `w` and `ess`, the debug of each update holds `n_policy` (K), `w_policy` (the total weight of the K policy samples) and `best_policy` (1 if the cheapest sample is a policy sample); the properties `mean_w_policy` and `mean_best_policy` give their means over the episode. With `n_policy = 0` no policy call is made and the Gaussian draw is the same as alpha's, so the controller reproduces alpha bit for bit. Guided MPPI runs on the CPU, like the flow policy. Internally, `_sample(x)` draws the N sequences (the K chunks first, then the Gaussian ones) `_score(x, V)` computes the rollouts, costs, weights and debug values, and `_policy_stats(S, w)` the policy entries and their running sums, so subclasses can reuse them. `_sample` also takes the number of samples, the number of chunks and sigma; the defaults are gamma's.
 
 `make_gamma_refine(N=256, seed=0, n_refine=2, lam=1.0, frac=POLICY_FRACTION)` builds a `RefinedGuidedMPPI(cfg, policy, n_policy, n_refine)`, the "pick and refine" variant used in E3 (not in `CONTROLLERS`). Each update draws and scores the same N samples as gamma (same debug values and `w_policy` sums), but instead of averaging them it keeps only the cheapest, U = V[argmin S], the coarse-to-fine idea of Xue et al. 2024 (Sec. III-B). It then runs `n_refine` Gaussian MPPI iterations around U, each with N new samples from the controller's generator: V2 = clamp(U + sigma eps), weights w2 proportional to exp(-S2 / lambda), U <- U + sum_k w2_k (V2_k - U). One control step therefore costs N (1 + n_refine) rollouts and the same K policy chunks as gamma.
+
+`dial` and `dial_gamma` are `AnnealedMPPI(cfg, n_anneal, beta1, beta2, policy=None, n_policy=0)` objects. `cfg.N` is the total number of rollouts per control step: with I = `n_anneal`, each iteration gets N // I, and the remainder goes one each to the first iterations. With N = 256 and I = 2 these are 128 + 128 rollouts, and dial_gamma draws round(0.5 * 256 / 2) = 64 policy chunks and 64 Gaussian samples in the first iteration and 128 Gaussian samples in the second, so half as many chunks as gamma. `annealed_sigma(cfg, n_anneal, beta1, beta2)` gives the noise standard deviation of iteration i = I, ..., 1 at horizon step h = 1, ..., H (Xue et al. 2024, eq. 7): sigma exp(0.5 (-(I - i) / (beta1 I) - (H - h) / (beta2 H))). The first iteration (i = I) has the most noise and the first action (h = 1) the least; `math.inf` for a beta switches that decay off. With the defaults (I = 2, both betas 2, sigma = 1) the first and last action get 0.791 and 1.000 in the first iteration and 0.698 and 0.882 in the second. Each iteration draws Gaussian samples around the current plan and applies the MPPI update, and the next one starts from the new plan; the policy chunks are drawn only in the first. The debug holds `X`, `S`, `w` and `ess` of the last iteration, so the ESS is out of about N / I samples, and `n_anneal`; `n_policy`, `w_policy` and `best_policy` come from the first iteration and exist only with a policy (`mean_w_policy` is None for delta). With `n_anneal = 1` and both betas infinite it reproduces alpha, or gamma with a policy, bit for bit. A ValueError is raised unless 1 <= `n_anneal` <= N, `cfg.n_iters` is 1 and the policy chunks fit in the first iteration.
 
 `POLICY_FRACTION = 0.5` was checked on the tuning scenes with `python experiments/e1_samples.py --split`: 0.25 and 0.5 tie on successes (57 of 60), 0.25 is cheaper by less than one standard error, and 0.5 was kept.
 
 - Runs alpha (N = 256, seed 0) on scene 0 twice, each time with a fresh controller, then the expert once, then beta twice with seed 0, beta once with seed 1 and BC once. Then gamma (N = 256) twice with seed 0 and once with seed 1, and guided MPPI with `n_policy = 0` against alpha (N = 256, seed 0). Prints outcome, steps, mean ESS ("-" for the policies, which have none) and milliseconds per control step for each run, for gamma also the episode means of `w_policy` and `best_policy`, and whether the repeated alpha, beta and gamma trajectories are identical (they are: same scene, same seed) and whether the `n_policy = 0` run is identical to alpha (it is).
+- Then `AnnealedMPPI` with one iteration and no decay against alpha and, with 128 policy chunks, against gamma (both identical), one run of dial and dial_gamma (N = 256, 2 iterations; success after 54 and 32 steps), and the sigma of the first and last action in every iteration for I = 2 and I = 4.
 - On scene 0, gamma succeeds in 32 steps with seeds 0 and 1 (alpha: 53, the expert: 32); the policy samples carry 98% of the weight and the cheapest sample is a policy sample at every step.
 - Saves nothing.
 
@@ -384,18 +398,19 @@ Evaluates one controller on the test scenes. Each episode uses a fresh controlle
 
 Options:
 
-- `--controller {alpha, bc, beta, expert, gamma}`: the controller (default `alpha`).
-- `--N 256`: samples per update, alpha and gamma only (default 256); an error for the other controllers.
+- `--controller {alpha, bc, beta, dial, dial_gamma, expert, gamma}`: the controller (default `alpha`).
+- `--N 256`: samples per control step, alpha, gamma, dial and dial_gamma only (default 256); an error for the other controllers.
+- `--anneal 2`: annealing iterations (`n_anneal`), dial and dial_gamma only (default 2); an error for the other controllers. `--N` stays the total over the iterations, e.g. `python evaluate.py --controller dial --N 256 --anneal 4` runs 4 iterations of 64 samples and is saved as `dial_N256_I4`.
 - `--seeds {test, tune}`: the 200 test scenes or the 20 tuning scenes (default `test`).
 - `--n-scenes 200`: evaluate on the first n scenes of the set (default all).
 - `--replay SEED`: rerun the single episode on scene SEED exactly as in the evaluation, print it step by step and save it as a GIF, instead of evaluating.
 
-The run is named `alpha_N<N>`, `gamma_N<N>`, `expert`, `beta` or `bc`, with the suffix `_tune` on the tuning scenes (e.g. `expert_tune`), so a tuning run never replaces a test-set result.
+The run is named `alpha_N<N>`, `gamma_N<N>`, `dial_N<N>_I<n_anneal>`, `dial_gamma_N<N>_I<n_anneal>`, `expert`, `beta` or `bc`, with the suffix `_tune` on the tuning scenes (e.g. `expert_tune`), so a tuning run never replaces a test-set result.
 
-- Prints a summary: success, collision and timeout rates; a 95% Wilson interval for the success rate; mean cost and mean steps of successful episodes with their standard errors; mean ESS (nan for the policies); milliseconds per control step (total time over total steps); and the wall-clock time. It then prints the collisions grouped by hit (wall, obstacle 0, obstacle 1, ...), each with its count and the median step at which it happens, and, for gamma, the mean of `w_policy` over the episodes. For the expert it also prints the data-collection estimate: 1000 training episodes x mean steps x milliseconds per step, in minutes, and the expected number of (observation, chunk) pairs.
+- Prints a summary: success, collision and timeout rates; a 95% Wilson interval for the success rate; mean cost and mean steps of successful episodes with their standard errors; mean ESS (nan for the policies); milliseconds per control step (total time over total steps); and the wall-clock time. It then prints the collisions grouped by hit (wall, obstacle 0, obstacle 1, ...), each with its count and the median step at which it happens, and, for gamma and dial_gamma, the mean of `w_policy` over the episodes. For the expert it also prints the data-collection estimate: 1000 training episodes x mean steps x milliseconds per step, in minutes, and the expected number of (observation, chunk) pairs.
 - The episode cost is the shared step cost summed over the executed path, pairing each input u_t with the state x_{t+1} it produces. Cost and steps are averaged over successful episodes only, so compare success rates first: a controller that fails on hard scenes is averaged over easier ones.
 - Saves:
-  - `results/eval/<run>.csv`: one row per episode with controller, parameters (e.g. `N`), scene seed, outcome, hit, steps, episode cost, mean ESS (empty for controllers without ESS), `w_policy` (gamma only: the mean over the episode's updates of the policy samples' total weight; empty for the other controllers) and milliseconds per control step. The summary row has no `w_policy`.
+  - `results/eval/<run>.csv`: one row per episode with controller, parameters (e.g. `N`), scene seed, outcome, hit, steps, episode cost, mean ESS (empty for controllers without ESS), `w_policy` (gamma and dial_gamma only: the mean over the episode's updates of the policy samples' total weight; empty for the other controllers) and milliseconds per control step. The summary row has no `w_policy`.
 
 The hit column says what a collision hit, read from the final position of the episode (the first state in collision, checked without the cost margin): the index of the obstacle whose edge it is inside, or `wall` if it left the world. It is empty for a success or a timeout. The index is the obstacle's row in `scene.obstacles`; obstacle 0 is always the blocker on the start-goal line, while 1-4 are the other obstacles in placement order and have no fixed meaning across scenes. CSVs written before the column existed have no hit column until the run is repeated.
   - `results/eval_summary.csv`: one row per run with the summary above. Rerunning a run replaces its own row; the rows of other runs are kept.
@@ -404,7 +419,7 @@ With `--replay SEED`:
 
 - Prints one line per step: speed, distance to the nearest obstacle edge (negative inside), distance to the nearest wall, the control and, for MPPI, the ESS of the plan made at that state (for gamma also `w_policy`); then the outcome and, for a collision, the hit.
 - Saves:
-  - `results/replay/<run>_<SEED>.gif`: the episode in real time. MPPI frames are drawn like `results/mppi_episode.gif`. Gamma frames draw the policy samples in green and the Gaussian samples in blue, up to 64 of each with the five heaviest of each group darker, and the text box adds the step's policy weight share. Policy frames show the executed chunk rolled out from the current state and a text box with the step and the chunk's first action; for beta they also show 16 more chunks sampled from the same observation (not for gamma, whose frames show its own samples). These come from a separate generator and are drawn after the episode, so the replayed episode is the same as in the evaluation.
+  - `results/replay/<run>_<SEED>.gif`: the episode in real time. MPPI frames are drawn like `results/mppi_episode.gif`. Frames of dial and dial_gamma show the last iteration's samples, all Gaussian. Gamma frames draw the policy samples in green and the Gaussian samples in blue, up to 64 of each with the five heaviest of each group darker, and the text box adds the step's policy weight share. Policy frames show the executed chunk rolled out from the current state and a text box with the step and the chunk's first action; for beta they also show 16 more chunks sampled from the same observation (not for gamma, whose frames show its own samples). These come from a separate generator and are drawn after the episode, so the replayed episode is the same as in the evaluation.
   - `results/replay/<run>_<SEED>_last10.png`: the last 9 control steps and the outcome frame side by side.
 
 The expert collides in test scenes 10032 and 10097 because it approaches the wall faster than it can brake within its 1.6 s horizon; failed expert episodes are dropped from the demonstrations.
@@ -513,7 +528,7 @@ No run collides: 0 of 2520 episodes, so each run's collision rate is below 1.8% 
 
 Experiment E4: milliseconds per control step of alpha, beta, gamma and the expert (not BC), on the CPU with one thread. Needs `checkpoints/flow.pt` and an otherwise idle machine: close every other application. About 4 minutes on the reference machine.
 
-- Controllers: alpha for N in `E1_NS` and 2048, 4096, 8192; gamma for N in `E1_NS`; beta; the expert; and with 1, 2 and 5 Euler steps beta and gamma at N = 64 and 256. All others use the default 10 Euler steps.
+- Controllers: alpha for N in `E1_NS` and 2048, 4096, 8192; gamma for N in `E1_NS`; beta; the expert; and with 1, 2 and 5 Euler steps beta and gamma at N = 64 and 256. All others use the default 10 Euler steps. Also dial (N = 64 and 256 with `n_anneal` 2 and 4, N = 1024 and 4096 with 4) and dial_gamma (N = 64 and 256 with 2).
 - Scenes: the first 20 test scenes (`E4_SCENES`), 2 rounds (`E4_ROUNDS`). In each round and scene every controller runs one episode in turn, freshly built with the scene seed, so a slow drift of the machine affects all of them alike.
 - What is timed: each call of `act()` (`ms` of `run_episode`). The first 5 steps of every episode (`WARMUP`) are left out of the median and the 95th percentile; the phase means use every step.
 - Phases: with `controller.profile = True` a controller adds the seconds of each phase to `controller.phase_s`, which `reset` zeroes: "policy" is `encode_obs` plus `chunks`, "rollout" is `rollout` plus `trajectory_cost`. `profile` is False everywhere else.
@@ -526,42 +541,50 @@ Options:
 
 Prints one table and the fit t = t0 + c N to alpha's medians (t0 in ms, c in microseconds per rollout), and one line if a CUDA GPU is available (it is not used).
 
-Saves `results/e4_timing.csv`, one row per controller: `controller`, `N` and `n_euler` (empty where they do not apply), `median_ms` and `p95_ms` over the steps after the first 5 of each episode (`WARMUP`), `policy_ms`, `rollout_ms` and `other_ms` (means over all steps; other = total - policy - rollout), `n_steps` (all steps), `threads`, `cpu` and `torch`.
+Saves `results/e4_timing.csv`, one row per controller: `controller`, `N`, `n_euler` and `n_anneal` (empty where they do not apply), `median_ms` and `p95_ms` over the steps after the first 5 of each episode (`WARMUP`), `policy_ms`, `rollout_ms` and `other_ms` (means over all steps; other = total - policy - rollout), `n_steps` (all steps), `threads`, `cpu` and `torch`.
 
-Times on the reference machine (ms per control step; policy, rollout + cost and other are means):
+Times on the reference machine (I = `n_anneal`; ms per control step; policy, rollout + cost and other are means):
 
-| Controller | N | Euler steps | Median | p95 | Policy | Rollout + cost | Other | Steps |
-|---|---|---|---|---|---|---|---|---|
-| alpha | 8 | - | 0.77 | 0.81 | 0.00 | 0.67 | 0.10 | 2268 |
-| alpha | 16 | - | 0.78 | 0.80 | 0.00 | 0.68 | 0.10 | 2098 |
-| alpha | 32 | - | 0.82 | 0.83 | 0.00 | 0.72 | 0.10 | 1960 |
-| alpha | 64 | - | 0.88 | 0.90 | 0.00 | 0.77 | 0.11 | 1894 |
-| alpha | 128 | - | 1.00 | 1.03 | 0.00 | 0.89 | 0.12 | 1802 |
-| alpha | 256 | - | 1.23 | 1.29 | 0.00 | 1.10 | 0.14 | 1868 |
-| alpha | 1024 | - | 2.74 | 2.99 | 0.00 | 2.45 | 0.32 | 1742 |
-| alpha | 2048 | - | 4.74 | 5.34 | 0.00 | 4.35 | 0.55 | 1834 |
-| alpha | 4096 | - | 8.93 | 10.04 | 0.00 | 8.30 | 0.90 | 1826 |
-| alpha | 8192 | - | 21.24 | 25.80 | 0.00 | 19.09 | 1.68 | 1750 |
-| gamma | 8 | 10 | 2.46 | 2.52 | 1.60 | 0.70 | 0.17 | 1782 |
-| gamma | 16 | 10 | 2.65 | 2.71 | 1.77 | 0.72 | 0.17 | 1752 |
-| gamma | 32 | 10 | 3.04 | 3.11 | 2.12 | 0.76 | 0.17 | 1852 |
-| gamma | 64 | 10 | 3.77 | 3.84 | 2.79 | 0.82 | 0.18 | 1826 |
-| gamma | 128 | 10 | 5.24 | 5.35 | 4.12 | 0.94 | 0.19 | 1810 |
-| gamma | 256 | 10 | 8.18 | 8.37 | 6.83 | 1.16 | 0.21 | 1744 |
-| gamma | 1024 | 10 | 26.13 | 27.11 | 23.37 | 2.52 | 0.35 | 1794 |
-| beta | - | 10 | 1.20 | 1.24 | 1.20 | 0.00 | 0.01 | 912 |
-| expert | 2048 | - | 14.25 | 15.85 | 0.00 | 13.03 | 1.51 | 1884 |
-| beta | - | 1 | 0.26 | 0.28 | 0.27 | 0.00 | 0.01 | 832 |
-| gamma | 64 | 1 | 1.47 | 1.52 | 0.50 | 0.81 | 0.17 | 1960 |
-| gamma | 256 | 1 | 2.32 | 2.38 | 0.97 | 1.15 | 0.20 | 1764 |
-| beta | - | 2 | 0.37 | 0.39 | 0.37 | 0.00 | 0.01 | 790 |
-| gamma | 64 | 2 | 1.74 | 1.80 | 0.77 | 0.81 | 0.17 | 1898 |
-| gamma | 256 | 2 | 2.99 | 3.10 | 1.64 | 1.16 | 0.21 | 1854 |
-| beta | - | 5 | 0.68 | 0.70 | 0.68 | 0.00 | 0.01 | 940 |
-| gamma | 64 | 5 | 2.51 | 2.57 | 1.53 | 0.81 | 0.18 | 1886 |
-| gamma | 256 | 5 | 4.94 | 5.07 | 3.59 | 1.16 | 0.21 | 1752 |
+| Controller | N | Euler steps | I | Median | p95 | Policy | Rollout + cost | Other | Steps |
+|---|---|---|---|---|---|---|---|---|---|
+| alpha | 8 | - | - | 0.76 | 0.78 | 0.00 | 0.67 | 0.10 | 2268 |
+| alpha | 16 | - | - | 0.78 | 0.79 | 0.00 | 0.68 | 0.10 | 2098 |
+| alpha | 32 | - | - | 0.81 | 0.83 | 0.00 | 0.71 | 0.10 | 1960 |
+| alpha | 64 | - | - | 0.87 | 0.89 | 0.00 | 0.77 | 0.11 | 1894 |
+| alpha | 128 | - | - | 0.99 | 1.03 | 0.00 | 0.88 | 0.12 | 1802 |
+| alpha | 256 | - | - | 1.23 | 1.29 | 0.00 | 1.10 | 0.14 | 1868 |
+| alpha | 1024 | - | - | 2.73 | 2.99 | 0.00 | 2.45 | 0.31 | 1742 |
+| alpha | 2048 | - | - | 4.76 | 5.33 | 0.00 | 4.34 | 0.54 | 1834 |
+| alpha | 4096 | - | - | 8.84 | 9.95 | 0.00 | 8.27 | 0.88 | 1826 |
+| alpha | 8192 | - | - | 21.05 | 26.03 | 0.00 | 19.15 | 1.78 | 1750 |
+| gamma | 8 | 10 | - | 2.46 | 2.52 | 1.60 | 0.70 | 0.17 | 1782 |
+| gamma | 16 | 10 | - | 2.65 | 2.70 | 1.77 | 0.72 | 0.17 | 1752 |
+| gamma | 32 | 10 | - | 3.04 | 3.11 | 2.12 | 0.76 | 0.18 | 1852 |
+| gamma | 64 | 10 | - | 3.78 | 3.85 | 2.79 | 0.81 | 0.18 | 1826 |
+| gamma | 128 | 10 | - | 5.22 | 5.32 | 4.11 | 0.93 | 0.20 | 1810 |
+| gamma | 256 | 10 | - | 8.21 | 8.38 | 6.84 | 1.16 | 0.22 | 1744 |
+| gamma | 1024 | 10 | - | 27.10 | 27.71 | 23.97 | 2.53 | 0.37 | 1794 |
+| beta | - | 10 | - | 1.19 | 1.22 | 1.19 | 0.00 | 0.01 | 912 |
+| expert | 2048 | - | - | 14.22 | 15.85 | 0.00 | 13.06 | 1.49 | 1884 |
+| beta | - | 1 | - | 0.26 | 0.28 | 0.26 | 0.00 | 0.01 | 832 |
+| gamma | 64 | 1 | - | 1.48 | 1.52 | 0.50 | 0.81 | 0.17 | 1960 |
+| gamma | 256 | 1 | - | 2.30 | 2.38 | 0.96 | 1.14 | 0.20 | 1764 |
+| beta | - | 2 | - | 0.37 | 0.39 | 0.37 | 0.00 | 0.01 | 790 |
+| gamma | 64 | 2 | - | 1.75 | 1.79 | 0.77 | 0.81 | 0.18 | 1898 |
+| gamma | 256 | 2 | - | 2.98 | 3.07 | 1.63 | 1.15 | 0.21 | 1854 |
+| beta | - | 5 | - | 0.68 | 0.71 | 0.68 | 0.00 | 0.01 | 940 |
+| gamma | 64 | 5 | - | 2.51 | 2.57 | 1.52 | 0.81 | 0.18 | 1886 |
+| gamma | 256 | 5 | - | 4.93 | 5.04 | 3.58 | 1.15 | 0.21 | 1752 |
+| dial | 64 | - | 2 | 1.60 | 1.63 | 0.00 | 1.42 | 0.19 | 1860 |
+| dial | 256 | - | 2 | 1.98 | 2.04 | 0.00 | 1.76 | 0.23 | 1920 |
+| dial | 64 | - | 4 | 3.02 | 3.05 | 0.00 | 2.71 | 0.32 | 1864 |
+| dial | 256 | - | 4 | 3.41 | 3.47 | 0.00 | 3.06 | 0.36 | 1864 |
+| dial | 1024 | - | 4 | 4.85 | 5.07 | 0.00 | 4.36 | 0.52 | 1750 |
+| dial | 4096 | - | 4 | 10.98 | 12.06 | 0.00 | 9.79 | 1.33 | 1776 |
+| dial_gamma | 64 | 10 | 2 | 3.86 | 3.93 | 2.13 | 1.47 | 0.26 | 1772 |
+| dial_gamma | 256 | 10 | 2 | 6.22 | 6.37 | 4.12 | 1.82 | 0.30 | 1790 |
 
-Alpha's fit is t0 = 0.469 ms, c = 2.42 us per rollout. The largest N dominate it, so it is too low for small N: from N = 8 to 256 a rollout costs about 1.9 us on top of about 0.75 ms, which is why alpha's time hardly grows up to N = 64, and from N = 4096 to 8192 about 3.0 us. Rollouts and cost take 87-92% of alpha's step, the policy 65% (N = 8) to 89% (N = 1024) of gamma's with 10 Euler steps. One more Euler step costs about 0.10 ms for beta, 0.25 ms for gamma at N = 64 and 0.65 ms at N = 256.
+Alpha's fit is t0 = 0.473 ms, c = 2.40 us per rollout. The largest N dominate it, so it is too low for small N: from N = 8 to 256 a rollout costs about 1.9 us on top of about 0.75 ms, which is why alpha's time hardly grows up to N = 64, and from N = 4096 to 8192 about 3.0 us. Rollouts and cost take 87-92% of alpha's step, the policy 65% (N = 8) to 89% (N = 1024) of gamma's with 10 Euler steps. One more Euler step costs about 0.10 ms for beta, 0.26 ms for gamma at N = 64 and 0.66 ms at N = 256. At N = 64 and 256 a second annealing iteration adds about 0.7 ms to alpha's step; at N = 4096, 4 iterations take 1.24 times as long as one.
 
 ### `python experiments/e4_timing.py --spread`
 
@@ -600,6 +623,8 @@ Saves:
 | gamma, N = 256 | 5 | 99.5% (97.2-99.9%) | 1 | 1180.1 +- 17.6 | 0.863 | -76.2 +- 5.2 | 4.94 |
 | gamma, N = 256 | 10 | 100% (98.1-100%) | 0 | 1182.6 +- 18.7 | 0.873 | -77.7 +- 7.4 | 8.18 |
 
+The milliseconds here are those of the timing run before `--euler`; a later `python experiments/e4_timing.py` changes them in the second decimal only.
+
 ### `python experiments/e4_timing.py --report`
 
 Time against quality, from files on disk; runs no episode. Needs `results/e4_timing.csv`, the test-set runs of alpha for every N up to 8192, of gamma for `E1_NS` and of the expert in `results/eval/`, the per-episode files of `--euler` in `results/e4/`, and `checkpoints/flow.pt` (for its training time). Success and cost are computed from the per-episode files, because the paired differences need them. Times are medians with 1 thread. A few seconds.
@@ -624,9 +649,109 @@ Results:
 | 10 | N = 4096, 1206.1 | N = 256, 1182.6 | N = 256, 5 steps, 1180.1 | -22.7 +- 4.5 |
 | 20 | N = 4096, 1206.1 | N = 256, 1182.6 | N = 256, 5 steps, 1180.1 | -22.7 +- 4.5 |
 
-Break-even: N_alpha = 1024, c* = 2.90 us per rollout, fitted c = 2.42 us. Gamma (N = 64, 10 Euler steps) takes 1.03 ms per step more than that alpha, so the 580 s of offline cost are never repaid in time.
+Break-even: N_alpha = 1024, c* = 2.90 us per rollout, fitted c = 2.40 us. Gamma (N = 64, 10 Euler steps) takes 1.04 ms per step more than that alpha, so the 580 s of offline cost are never repaid in time.
 
-With 10 Euler steps gamma ties with alpha at N = 64 (3.77 ms; +4.8 +- 14.4 against alpha at N = 2048, 4.74 ms) and is cheaper from N = 128 on (5.24 ms; -17.8 +- 4.9 against N = 4096, 8.93 ms, and -11.1 +- 5.0 against N = 8192, 21.24 ms). With 2 steps, N = 256 (2.99 ms) is already cheaper than alpha at N = 1024 (2.74 ms) by 24.4 +- 4.0. The lowest-cost gamma run of a budget is chosen on the same test scenes it is scored on, which favors it slightly.
+With 10 Euler steps gamma ties with alpha at N = 64 (3.78 ms; +4.8 +- 14.4 against alpha at N = 2048, 4.76 ms) and is cheaper from N = 128 on (5.22 ms; -17.8 +- 4.9 against N = 4096, 8.84 ms, and -11.1 +- 5.0 against N = 8192, 21.05 ms). With 2 steps, N = 256 (2.98 ms) is already cheaper than alpha at N = 1024 (2.73 ms) by 24.4 +- 4.0. The lowest-cost gamma run of a budget is chosen on the same test scenes it is scored on, which favors it slightly.
+
+### `python experiments/e5_dial.py`
+
+Experiment E5: annealed MPPI without the policy (dial, delta) and with it (dial_gamma, epsilon) against alpha and gamma with the same total number of rollouts, on the 200 test scenes. `iter` is dial with beta1 = beta2 = inf: the same iterations with constant noise.
+
+- Runs: dial, dial_gamma and iter for N in {16, 64, 256} and `n_anneal` in {2, 4}; dial at N = 1024 and 4096 with `n_anneal` = 4; dial and dial_gamma at N = 64 with both `n_anneal` on the E2 conditions rotated and many. alpha and gamma are read from `results/eval/` (alpha up to N = 4096) and `results/e2/` and never rerun.
+- `--only RUN ...`: evaluate only these runs, e.g. `--only dial_N64_I2 rotated_dialgamma_N64_I2`; the report always covers every CSV on disk.
+- `--plot-only`: run nothing; print the report and redraw the figure.
+- `--gifs`: instead of the experiment, replay dial and dial_gamma (N = 64, `n_anneal` = 2) on the rotated test scene 10032, where gamma times out near the goal (its replay is `results/e2/replay/rotated_gamma_10032.gif`), and on the normal test scene 10000. Prints every step, then per episode the outcome, the steps and the smallest distance to the goal. The frames show the samples of the last iteration, all Gaussian; the policy weight in the text box is that of the first. Saves `results/e5/replay/<name>_<seed>.gif` and `_last10.png`.
+- `--modes`: instead of the experiment, dial and dial_gamma (N = 64, `n_anneal` = 2) on the 210 near-symmetric scenes of E3, each episode with the controller seed of its scene (`E3_SEEDS`). Prints success, the share of episodes passing left of the blocker, the mean cost and the steps, next to `alpha_lam1` and `gamma_lam1` read from `results/e3_modes.csv`, and saves them in `results/e5_modes.csv`. About 1 minute.
+
+The runs behind the CSVs took about 5.5 minutes with 6 processes in parallel on the reference machine; one after the other they take longer. Their `ms_per_step` was therefore measured on a loaded machine; use `results/e4_timing.csv` for times.
+
+Saves:
+
+- `results/e5/<run>.csv`, with runs named `dial_N<N>_I<n_anneal>`, `dialgamma_...`, `iter_...` and with the prefix `rotated_` or `many_` on a shifted condition: one row per episode, columns of `results/eval/` plus `n_anneal`.
+- `results/e5_dial.csv`: one row per run and per alpha and gamma reference: the summary of `evaluate.py`, the mean `w_policy` and the paired cost differences to alpha and to gamma at the same N and condition (only to alpha for N = 1024 and 4096).
+- `results/e5_dial.png` and `.pdf`: (a) paired cost difference to alpha at the same N +- SE for N in {16, 64, 256}: gamma, and dial, iter and dial_gamma with 2 iterations; (b) mean cost of successes +- SE against median ms per step on a log axis, points labeled with N (64 and up): alpha, gamma with 10 and with 5 Euler steps, and dial with 4 iterations; (c) success rate with its 95% Wilson interval on nominal, many and rotated at N = 64 (iterations: 2), axis from 90%. Besides `e5_dial.csv` it reads `results/e1_paired.csv` and `results/e1_gamma.csv` (gamma), `results/e4_timing.csv` (times) and `results/e4_euler.csv` (5 Euler steps).
+
+Results on the nominal test scenes (I = `n_anneal`; paired differences are the run's cost minus the reference's at the same N, on the scenes both solve; median ms from `results/e4_timing.csv`, "-" where not timed):
+
+| N | Controller | I | Success (95% CI) | Collisions / timeouts | Cost of successes | Paired - alpha | Paired - gamma | Median ms |
+|---|---|---|---|---|---|---|---|---|
+| 16 | alpha | - | 98.5% (95.7-99.5%) | 3 / 0 | 1539.1 +- 36.2 | - | - | 0.78 |
+| 16 | gamma | - | 97.5% (94.3-98.9%) | 5 / 0 | 1342.5 +- 36.4 | -207.8 +- 38.3 | - | 2.65 |
+| 16 | dial | 2 | 99.0% (96.4-99.7%) | 2 / 0 | 1551.0 +- 30.4 | +5.0 +- 33.0 | +217.1 +- 35.1 | - |
+| 16 | dial_gamma | 2 | 95.0% (91.0-97.3%) | 10 / 0 | 1447.2 +- 47.8 | -82.5 +- 52.6 | +132.6 +- 39.6 | - |
+| 16 | iter | 2 | 99.5% (97.2-99.9%) | 1 / 0 | 1583.7 +- 45.6 | +39.9 +- 30.2 | +225.3 +- 50.0 | - |
+| 16 | dial | 4 | 96.0% (92.3-98.0%) | 8 / 0 | 1756.5 +- 58.7 | +249.0 +- 52.8 | +400.9 +- 61.1 | - |
+| 16 | dial_gamma | 4 | 85.0% (79.4-89.3%) | 30 / 0 | 1528.3 +- 49.5 | +21.0 +- 51.3 | +224.4 +- 46.5 | - |
+| 16 | iter | 4 | 94.0% (89.8-96.5%) | 12 / 0 | 1811.2 +- 62.3 | +286.1 +- 48.6 | +472.7 +- 64.4 | - |
+| 64 | alpha | - | 100% (98.1-100%) | 0 / 0 | 1332.2 +- 20.1 | - | - | 0.87 |
+| 64 | gamma | - | 100% (98.1-100%) | 0 / 0 | 1218.9 +- 23.8 | -113.3 +- 15.6 | - | 3.78 |
+| 64 | dial | 2 | 100% (98.1-100%) | 0 / 0 | 1296.8 +- 21.4 | -35.5 +- 9.9 | +77.8 +- 16.4 | 1.60 |
+| 64 | dial_gamma | 2 | 97.5% (94.3-98.9%) | 5 / 0 | 1225.5 +- 20.9 | -102.0 +- 11.4 | +30.5 +- 8.8 | 3.86 |
+| 64 | iter | 2 | 100% (98.1-100%) | 0 / 0 | 1309.0 +- 25.9 | -23.2 +- 16.0 | +90.1 +- 16.3 | - |
+| 64 | dial | 4 | 99.5% (97.2-99.9%) | 1 / 0 | 1294.5 +- 23.8 | -38.2 +- 13.5 | +75.3 +- 18.9 | 3.02 |
+| 64 | dial_gamma | 4 | 98.0% (95.0-99.2%) | 4 / 0 | 1274.5 +- 25.3 | -54.4 +- 16.8 | +59.2 +- 19.7 | - |
+| 64 | iter | 4 | 99.5% (97.2-99.9%) | 1 / 0 | 1332.2 +- 29.9 | +1.7 +- 20.9 | +115.1 +- 24.4 | - |
+| 256 | alpha | - | 100% (98.1-100%) | 0 / 0 | 1260.3 +- 19.2 | - | - | 1.23 |
+| 256 | gamma | - | 100% (98.1-100%) | 0 / 0 | 1182.6 +- 18.7 | -77.7 +- 7.4 | - | 8.21 |
+| 256 | dial | 2 | 100% (98.1-100%) | 0 / 0 | 1226.2 +- 19.3 | -34.1 +- 6.4 | +43.6 +- 8.2 | 1.98 |
+| 256 | dial_gamma | 2 | 100% (98.1-100%) | 0 / 0 | 1198.6 +- 21.2 | -61.7 +- 13.1 | +16.1 +- 13.6 | 6.22 |
+| 256 | iter | 2 | 100% (98.1-100%) | 0 / 0 | 1222.9 +- 19.2 | -37.4 +- 7.0 | +40.3 +- 8.6 | - |
+| 256 | dial | 4 | 99.5% (97.2-99.9%) | 1 / 0 | 1213.2 +- 19.5 | -48.0 +- 8.1 | +29.3 +- 6.4 | 3.41 |
+| 256 | dial_gamma | 4 | 99.0% (96.4-99.7%) | 2 / 0 | 1219.3 +- 25.7 | -35.5 +- 18.7 | +42.3 +- 18.0 | - |
+| 256 | iter | 4 | 100% (98.1-100%) | 0 / 0 | 1205.9 +- 17.8 | -54.4 +- 5.0 | +23.3 +- 6.6 | - |
+| 1024 | alpha | - | 100% (98.1-100%) | 0 / 0 | 1223.2 +- 18.6 | - | - | 2.73 |
+| 1024 | dial | 4 | 99.5% (97.2-99.9%) | 1 / 0 | 1195.2 +- 20.6 | -24.3 +- 10.8 | - | 4.85 |
+| 4096 | alpha | - | 100% (98.1-100%) | 0 / 0 | 1206.1 +- 18.2 | - | - | 8.84 |
+| 4096 | dial | 4 | 99.0% (96.4-99.7%) | 2 / 0 | 1160.4 +- 16.6 | -39.0 +- 3.3 | - | 10.98 |
+
+At equal N gamma is cheaper than delta everywhere. Two iterations make delta cheaper than alpha at N = 64 and 256 but not at N = 16, where each iteration has only 8 samples. The gain comes mostly from iterating rather than from the decreasing noise: with I = 2, dial - iter is -12.3 +- 17.1 at N = 64 and +3.3 +- 7.3 at N = 256; with I = 4 the decrease helps at N = 64 (-40.3 +- 18.8) and not at N = 256 (+6.5 +- 7.5). Epsilon is cheaper than delta with I = 2 but never cheaper than gamma, and collides more often than gamma at N = 16 and 64.
+
+Results on the shifted scenes of E2 (N = 64):
+
+| Condition | Controller | I | Success (95% CI) | Collisions / timeouts | Cost of successes | Paired - alpha | Paired - gamma |
+|---|---|---|---|---|---|---|---|
+| rotated | alpha | - | 100% (98.1-100%) | 0 / 0 | 1352.5 +- 22.6 | - | - |
+| rotated | gamma | - | 96.5% (93.0-98.3%) | 5 / 2 | 1263.7 +- 21.3 | -81.5 +- 13.3 | - |
+| rotated | dial | 2 | 99.5% (97.2-99.9%) | 1 / 0 | 1293.3 +- 19.8 | -56.4 +- 10.2 | +24.4 +- 10.2 |
+| rotated | dial_gamma | 2 | 98.5% (95.7-99.5%) | 3 / 0 | 1266.2 +- 26.5 | -79.4 +- 20.2 | +1.8 +- 18.5 |
+| rotated | dial | 4 | 100% (98.1-100%) | 0 / 0 | 1342.1 +- 37.5 | -10.4 +- 31.2 | +68.8 +- 31.3 |
+| rotated | dial_gamma | 4 | 96.0% (92.3-98.0%) | 8 / 0 | 1333.0 +- 35.9 | -11.8 +- 28.5 | +73.3 +- 28.4 |
+| many | alpha | - | 100% (98.1-100%) | 0 / 0 | 1711.3 +- 33.4 | - | - |
+| many | gamma | - | 98.0% (95.0-99.2%) | 4 / 0 | 1625.8 +- 38.3 | -71.3 +- 32.5 | - |
+| many | dial | 2 | 100% (98.1-100%) | 0 / 0 | 1673.9 +- 32.2 | -37.5 +- 15.8 | +34.0 +- 32.1 |
+| many | dial_gamma | 2 | 98.5% (95.7-99.5%) | 3 / 0 | 1625.9 +- 35.6 | -81.8 +- 26.2 | -11.1 +- 35.0 |
+| many | dial | 4 | 99.5% (97.2-99.9%) | 1 / 0 | 1677.7 +- 34.2 | -33.1 +- 18.3 | +35.8 +- 30.7 |
+| many | dial_gamma | 4 | 95.0% (91.0-97.3%) | 10 / 0 | 1759.5 +- 51.7 | +60.3 +- 40.2 | +103.1 +- 45.9 |
+
+On rotated, gamma's two timeouts (scenes 10032 and 10122) are stalls near the goal; delta and epsilon have no timeout in any run. With I = 4 epsilon collides more often than with I = 2 on both conditions.
+
+Comparisons at similar time (paired cost on the scenes both solve; these pairs are computed from the per-episode files and are not in `e5_dial.csv`):
+
+| First (median ms) | Second (median ms) | Paired cost, first - second |
+|---|---|---|
+| gamma, N = 256, 5 Euler steps (4.93) | dial, N = 1024, I = 4 (4.85) | -15.1 +- 10.7 |
+| gamma, N = 256, 10 Euler steps (8.21) | dial, N = 4096, I = 4 (10.98) | +15.2 +- 6.4 |
+| gamma, N = 256, 5 Euler steps (4.93) | dial, N = 4096, I = 4 (10.98) | +16.2 +- 4.1 |
+| dial, N = 4096, I = 4 (10.98) | alpha, N = 8192 (21.05) | -32.0 +- 3.2 |
+| dial, N = 4096, I = 4 (10.98) | expert (14.23) | -3.2 +- 5.2 |
+
+Results of `--modes`:
+
+| Run | Success (95% CI) | Passes left | Cost of successes | Steps |
+|---|---|---|---|---|
+| alpha_lam1 | 100% (98.2-100%) | 53.3% | 1056.6 +- 2.5 | 47.5 |
+| gamma_lam1 | 100% (98.2-100%) | 71.0% | 988.0 +- 0.9 | 47.5 |
+| dial_I2 | 100% (98.2-100%) | 51.0% | 1032.0 +- 1.9 | 48.8 |
+| dialgamma_I2 | 100% (98.2-100%) | 62.4% | 995.7 +- 1.0 | 46.0 |
+
+### `python experiments/e5_dial.py --tune`
+
+The annealing temperatures of delta (`make_dial`) on the 20 tuning scenes: beta1 and beta2 in {0.5, 1, 2, inf} (inf = no decay) with `n_anneal` 2 and 4 at N = 64, and alpha at N = 64, through `evaluate()`. Nothing is written to `results/eval/` and the test set is not used. About 1.5 minutes on the reference machine.
+
+- Prints one table per `n_anneal`: successes, mean cost of successes +- SE, the paired cost difference to alpha on the scenes both solve, the share where delta is cheaper, and the mean ESS (of the last iteration, so out of N / `n_anneal` samples).
+- Chooses one pair for both `n_anneal`: the most successes summed over them, then the lowest mean cost. Prints it next to the defaults of `make_dial`, and the paired difference to (inf, inf) of the choice and of the best finite pair, with the cost of a scene averaged over both `n_anneal`; it says whether they are within one SE.
+- The choice is (2, 2), the default: 40/40 successes, mean cost 1293.9, and -12.9 +- 13.9 against (inf, inf), within one SE.
+- Saves `results/e5_tune.csv`: one row for alpha and one per `n_anneal` and pair.
 
 ### Files in `results/`
 
@@ -676,7 +801,12 @@ Every file in `results/` and the command that makes it:
 | `e2/replay/<condition>_beta_10000.gif`, `e2/replay/<condition>_gamma_10000.gif` and their `_last10.png` for condition in {many, large, rotated}; `e2/replay/rotated_gamma_10032.gif`, `e2/replay/rotated_alpha_10032.gif` and their `_last10.png` | `python experiments/e2_ood.py --gifs` (after `python experiments/e2_ood.py`) |
 | `e3/<controller>_lam<lambda>.csv` for controller in {alpha, gamma} and lambda in {0.01, 0.1, 1, 10, 100}, `e3/refine1_lam1.csv`, `e3/refine2_lam1.csv`, `e3_modes.csv`, `e3_lambda.png`, `e3_lambda.pdf`, `e3_averaging.png`, `e3_averaging.pdf` | `python experiments/e3_modes.py` (after `python flow_policy.py`) |
 | `e3_modes.csv`, `e3_lambda.png`, `e3_lambda.pdf`, `e3_averaging.png`, `e3_averaging.pdf` from the CSVs on disk | `python experiments/e3_modes.py --plot-only` |
-| `e4_timing.csv` | `python experiments/e4_timing.py` (after `python flow_policy.py`) |
+| `e4_timing.csv` | `python experiments/e4_timing.py` (after `python flow_policy.py`; run again under E5) |
 | `e4/beta_E<k>.csv`, `e4/gamma_N<N>_E<k>.csv` for k in {1, 2, 5} and N in {64, 256}, `e4_euler.csv` | `python experiments/e4_timing.py --euler` (after the test-set runs alpha_N64, alpha_N256, gamma_N64, gamma_N256 and beta, and `python experiments/e4_timing.py`) |
 | `eval/alpha_N<N>.csv` for N in {2048, 4096, 8192} and their rows in `eval_summary.csv` | `python evaluate.py --controller alpha --N <N>` |
 | `e4_budget.csv`, `e4_offline.csv`, `e4_pareto.png`, `e4_pareto.pdf`, `e4_phases.png`, `e4_phases.pdf` | `python experiments/e4_timing.py --report` (after every other E4 command, the alpha runs above, E1 and the expert) |
+| `e5_tune.csv` | `python experiments/e5_dial.py --tune` |
+| `e5/<run>.csv`, `e5_dial.csv`, `e5_dial.png`, `e5_dial.pdf` | `python experiments/e5_dial.py` (after E1, the alpha runs with N = 4096, E2, and `python experiments/e4_timing.py` with and without `--euler`) |
+| `e5_dial.csv`, `e5_dial.png`, `e5_dial.pdf` from the CSVs on disk | `python experiments/e5_dial.py --plot-only` |
+| `e5/replay/rotated_dialgamma_10032.gif`, `e5/replay/rotated_dial_10032.gif`, `e5/replay/dial_N64_I2_10000.gif`, `e5/replay/dialgamma_N64_I2_10000.gif` and their `_last10.png` | `python experiments/e5_dial.py --gifs` (after `python flow_policy.py`) |
+| `e5_modes.csv` | `python experiments/e5_dial.py --modes` (after `python experiments/e3_modes.py`) |

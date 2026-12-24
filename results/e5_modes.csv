@@ -1,0 +1,5 @@
+run,N,n_anneal,n,success_rate,success_ci_low,success_ci_high,left_share,mean_cost_success,se_cost_success,mean_steps_success
+alpha_lam1,64,,210,1.0,0.982,1.0,0.5333,1056.5578,2.4726,47.4714
+gamma_lam1,64,,210,1.0,0.982,1.0,0.7095,987.9521,0.8887,47.4714
+dial_I2,64,2,210,1.0,0.982,1.0,0.5095,1031.9553,1.935,48.8095
+dialgamma_I2,64,2,210,1.0,0.982,1.0,0.6238,995.7382,1.0148,46.0429

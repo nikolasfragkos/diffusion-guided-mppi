@@ -14,7 +14,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # repo root, for env, evaluate and controllers
 
-from controllers import get_policy, make_alpha, make_beta, make_expert, make_gamma
+from controllers import get_policy, make_alpha, make_beta, make_dial, make_dial_gamma, make_expert, make_gamma
 from e1_samples import ALPHA_LABEL, E1_NS, EXPERT_LABEL, GAMMA_LABEL, _paired_diff, _write_rows
 from e2_ood import load_episodes, write_episodes
 from env import (
@@ -44,6 +44,8 @@ WARMUP = 5  # first steps of every episode left out of the median and the 95th p
 E4_ALPHA_NS = E1_NS + (2048, 4096, 8192)
 E4_FEW_EULER = (1, 2, 5)  # besides the default EULER_STEPS
 E4_EULER_NS = (64, 256)  # gamma's N at E4_FEW_EULER
+E4_DIAL = ((64, 2), (256, 2), (64, 4), (256, 4), (1024, 4), (4096, 4))  # (N, n_anneal) of delta
+E4_DIAL_GAMMA = ((64, 2), (256, 2))  # and of epsilon
 E4_CSV = RESULTS_DIR / "e4_timing.csv"
 E4_DIR = RESULTS_DIR / "e4"  # --euler: per-episode CSVs
 E4_EULER_CSV = RESULTS_DIR / "e4_euler.csv"
@@ -115,7 +117,7 @@ def cpu_model() -> str:
 
 
 def controller_specs() -> list[tuple[dict[str, Any], Callable]]:
-    """(CSV labels, factory taking seed=) of every timed controller; None where N or n_euler does not apply"""
+    """(CSV labels, factory taking seed=) of every timed controller; None where N, n_euler or n_anneal does not apply"""
     specs = [({"controller": "alpha", "N": N, "n_euler": None}, partial(make_alpha, N=N)) for N in E4_ALPHA_NS]
     specs += [({"controller": "gamma", "N": N, "n_euler": EULER_STEPS}, partial(make_gamma, N=N)) for N in E1_NS]
     specs.append(({"controller": "beta", "N": None, "n_euler": EULER_STEPS}, make_beta))
@@ -124,7 +126,12 @@ def controller_specs() -> list[tuple[dict[str, Any], Callable]]:
         specs.append(({"controller": "beta", "N": None, "n_euler": n}, partial(make_beta, n_euler=n)))
         for N in E4_EULER_NS:
             specs.append(({"controller": "gamma", "N": N, "n_euler": n}, partial(make_gamma, N=N, n_euler=n)))
-    return specs
+    for N, i in E4_DIAL:
+        specs.append(({"controller": "dial", "N": N, "n_euler": None, "n_anneal": i}, partial(make_dial, N=N, n_anneal=i)))
+    for N, i in E4_DIAL_GAMMA:
+        labels = {"controller": "dial_gamma", "N": N, "n_euler": EULER_STEPS, "n_anneal": i}
+        specs.append((labels, partial(make_dial_gamma, N=N, n_anneal=i)))
+    return [({**labels, "n_anneal": labels.get("n_anneal")}, make) for labels, make in specs]
 
 
 def run_timing(seeds: range, rounds: int, threads: int) -> list[dict[str, Any]]:
@@ -176,11 +183,11 @@ def fit_alpha(rows: list[dict[str, Any]]) -> tuple[float, float]:
 def print_timing(rows: list[dict[str, Any]]) -> None:
     """Table of the rows and the linear fit of alpha's medians"""
     print(f"\n{rows[0]['cpu']}, torch {rows[0]['torch']}, {rows[0]['threads']} thread(s), times in ms per control step")
-    print(f"{'controller':<10} {'N':>5} {'n_euler':>7} {'median':>8} {'p95':>8} {'policy':>8} {'rollout':>8} {'other':>8} {'steps':>6}")
+    print(f"{'controller':<10} {'N':>5} {'n_euler':>7} {'I':>2} {'median':>8} {'p95':>8} {'policy':>8} {'rollout':>8} {'other':>8} {'steps':>6}")
     for r in rows:
-        N, n_euler = ("-" if r[k] is None else r[k] for k in ("N", "n_euler"))
+        N, n_euler, n_anneal = ("-" if r[k] is None else r[k] for k in ("N", "n_euler", "n_anneal"))
         print(
-            f"{r['controller']:<10} {N:>5} {n_euler:>7} {r['median_ms']:8.3f} {r['p95_ms']:8.3f} "
+            f"{r['controller']:<10} {N:>5} {n_euler:>7} {n_anneal:>2} {r['median_ms']:8.3f} {r['p95_ms']:8.3f} "
             f"{r['policy_ms']:8.3f} {r['rollout_ms']:8.3f} {r['other_ms']:8.3f} {r['n_steps']:6d}"
         )
     t0, c = fit_alpha(rows)
@@ -266,14 +273,14 @@ def report_euler() -> None:
 
 
 def load_joined() -> list[dict[str, Any]]:
-    """E4_CSV rows with numbers parsed, plus the test-set episodes by seed and their summary; beta keeps only the times"""
+    """E4_CSV rows with numbers parsed, plus the test-set episodes by seed and their summary for alpha, gamma and the expert"""
     with E4_CSV.open(newline="") as f:
         rows = list(csv.DictReader(f))
     for r in rows:
         r["N"], r["n_euler"] = (int(r[k]) if r[k] else None for k in ("N", "n_euler"))
         for k in ("median_ms", "p95_ms", "policy_ms", "rollout_ms", "other_ms"):
             r[k] = float(r[k])
-        if r["controller"] == "beta":
+        if r["controller"] not in ("alpha", "gamma", "expert"):
             continue
         if r["controller"] == "expert":
             path = EVAL_DIR / "expert.csv"

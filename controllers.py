@@ -1,6 +1,7 @@
 """Controllers sharing the reset(scene) and act(state) -> u interface"""
 
 import argparse
+import math
 import time
 from dataclasses import replace
 from functools import lru_cache
@@ -36,6 +37,9 @@ from mppi import EXPERT_CONFIG, MPPI, MPPIConfig
 from obs import encode_obs
 
 POLICY_FRACTION = 0.5  # gamma: share of the N rollouts sampled from the flow policy
+N_ANNEAL = 2  # delta, epsilon: annealing iterations per control step
+BETA1 = 2.0  # decay of the noise over the iterations, math.inf = none
+BETA2 = 2.0  # decay of the noise towards the first action of the horizon, math.inf = none
 MODES_CHUNKS = 50  # --modes, panel (a): flow chunks from the start observation
 MODES_SEED = 0  # --modes, panel (a): their generator
 MODES_RUNS = 20  # --modes, panel (b): beta seeds 0..MODES_RUNS-1
@@ -150,10 +154,17 @@ class GuidedMPPI(MPPI):
         """Share of this episode's updates whose cheapest sample came from the policy"""
         return self._sum_best_policy / self._n_updates if self._n_updates else None
 
-    def _sample(self, x: torch.Tensor) -> torch.Tensor:
-        """The N control sequences [N, H, 2]: K policy chunks from state x, then N - K Gaussian perturbations of U"""
-        cfg, K = self.cfg, self.n_policy
-        G = cfg.N - K
+    def _sample(
+        self, x: torch.Tensor, n: int | None = None, n_policy: int | None = None, sigma: float | torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """n control sequences [n, H, 2]: n_policy policy chunks from state x, then Gaussian perturbations of U
+
+        Defaults: cfg.N, self.n_policy and cfg.sigma; sigma may also be a tensor [1, H, 1]
+        """
+        cfg = self.cfg
+        K = self.n_policy if n_policy is None else n_policy
+        G = (cfg.N if n is None else n) - K
+        sigma = cfg.sigma if sigma is None else sigma
         parts = []
         if K > 0:
             t0 = time.perf_counter()
@@ -161,7 +172,7 @@ class GuidedMPPI(MPPI):
             parts.append(self.policy.chunks(obs, K, self.gen, n_steps=self.n_euler).to(self.device))  # [K, H, 2], already within U_MAX
             if self.profile:
                 self.phase_s["policy"] += time.perf_counter() - t0
-        eps = cfg.sigma * torch.randn(G, cfg.H, 2, generator=self.gen, device=self.device)
+        eps = sigma * torch.randn(G, cfg.H, 2, generator=self.gen, device=self.device)
         parts.append((self.U + eps).clamp(-U_MAX, U_MAX))
         return torch.cat(parts) if len(parts) > 1 else parts[0]  # policy samples first
 
@@ -169,12 +180,13 @@ class GuidedMPPI(MPPI):
         V = self._sample(x)
         # From here on identical to MPPI._improve
         eps = V - self.U
-        _, w = self._score(x, V)
+        S, w = self._score(x, V)
+        self.debug.update(self._policy_stats(S, w))
         self.U = self.U +(w[:, None, None] * eps).sum(dim=0)  # equals sum_k w_k V_k since sum_k w_k = 1
 
     def _score(self, x: torch.Tensor, V: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Costs S [N] and weights w [N] of the samples V from state x; fills debug and the running sums"""
-        cfg, st, K = self.cfg, self.scene, self.n_policy
+        """Costs S [N] and weights w [N] of the samples V from state x; fills debug"""
+        cfg, st = self.cfg, self.scene
         t0 = time.perf_counter()
         X = rollout(x, V)
         S = trajectory_cost(X, V, st.goal, st.obstacles)
@@ -183,18 +195,18 @@ class GuidedMPPI(MPPI):
         # Plain exp(-S / lambda) weights: the base distribution is the sampling distribution itself
         # (alpha = 1 in Williams et al. 2018, Sec. III-D2, extended to the policy-Gaussian mixture)
         w = torch.softmax(-(S - S.min()) / cfg.lam, dim=0)
-        ess = 1.0 / (w**2).sum()
+        self.debug = {"X": X, "S": S, "w": w, "ess": 1.0 / (w**2).sum()}
+        return S, w
 
+    def _policy_stats(self, S: torch.Tensor, w: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Debug entries of an update whose first n_policy samples are policy chunks; adds them to the running sums"""
+        K = self.n_policy
         w_policy = w[:K].sum()
         best_policy = torch.tensor(float(int(torch.argmin(S)) < K))
-        self.debug = {
-            "X": X, "S": S, "w": w, "ess": ess,
-            "n_policy": torch.tensor(K), "w_policy": w_policy, "best_policy": best_policy,
-        }
         self._n_updates += 1
         self._sum_w_policy += float(w_policy)
         self._sum_best_policy += float(best_policy)
-        return S, w
+        return {"n_policy": torch.tensor(K), "w_policy": w_policy, "best_policy": best_policy}
 
 
 class RefinedGuidedMPPI(GuidedMPPI):
@@ -211,7 +223,8 @@ class RefinedGuidedMPPI(GuidedMPPI):
     def _improve(self, x: torch.Tensor) -> None:
         cfg, st = self.cfg, self.scene
         V = self._sample(x)
-        S, _ = self._score(x, V)  # debug and w_policy sums as in GuidedMPPI
+        S, w = self._score(x, V)
+        self.debug.update(self._policy_stats(S, w))  # as in GuidedMPPI
         # Coarse proposal from the mixture, then local refinement (Xue et al. 2024, Sec. III-B)
         U = V[int(torch.argmin(S))]
         for _ in range(self.n_refine):
@@ -222,6 +235,57 @@ class RefinedGuidedMPPI(GuidedMPPI):
             w2 = torch.softmax(-(S2 - S2.min()) / cfg.lam, dim=0)
             U = U + (w2[:, None, None] * (V2 - U)).sum(dim=0)
         self.U = U
+
+
+def annealed_sigma(cfg: MPPIConfig, n_anneal: int, beta1: float, beta2: float) -> list[torch.Tensor]:
+    """Noise standard deviation per horizon step [1, H, 1] of every iteration, first iteration (i = n_anneal) first"""
+    # Xue et al. 2024, eq. 7
+    h = torch.arange(1, cfg.H + 1, dtype=torch.float32)
+    sigmas = []
+    for i in range(n_anneal, 0, -1):
+        log_var = -(n_anneal - i) / (beta1 * n_anneal) - (cfg.H - h) / (beta2 * cfg.H)
+        sigmas.append((cfg.sigma * torch.exp(0.5 * log_var)).view(1, cfg.H, 1))
+    return sigmas
+
+
+class AnnealedMPPI(GuidedMPPI):
+    """MPPI that splits its cfg.N rollouts over n_anneal updates with decreasing noise; policy chunks only in the first"""
+
+    def __init__(
+        self,
+        cfg: MPPIConfig,
+        n_anneal: int,
+        beta1: float,
+        beta2: float,
+        policy: FlowPolicy | None = None,
+        n_policy: int = 0,
+        device: torch.device | str = "cpu",
+        n_euler: int = EULER_STEPS,
+    ) -> None:
+        if not 1 <= n_anneal <= cfg.N:
+            raise ValueError(f"n_anneal must be in [1, {cfg.N}], got {n_anneal}")
+        if cfg.n_iters != 1:
+            raise ValueError("n_iters must be 1: cfg.N is the total over the annealing iterations")
+        if policy is None and n_policy > 0:
+            raise ValueError("n_policy > 0 needs a policy")
+        super().__init__(cfg, policy, n_policy, device, n_euler)
+        self.sigmas = [s.to(self.device) for s in annealed_sigma(cfg, n_anneal, beta1, beta2)]
+        base, extra = divmod(cfg.N, n_anneal)
+        self.n_samples = [base + (j < extra) for j in range(n_anneal)]  # sums to cfg.N
+        if n_policy > self.n_samples[0]:
+            raise ValueError(f"n_policy must be at most {self.n_samples[0]}, the samples of the first iteration, got {n_policy}")
+
+    def _improve(self, x: torch.Tensor) -> None:
+        policy_stats = {}
+        for j, (n, sigma) in enumerate(zip(self.n_samples, self.sigmas)):
+            V = self._sample(x, n, self.n_policy if j == 0 else 0, sigma)
+            eps = V - self.U  # noise actually applied
+            S, w = self._score(x, V)
+            if j == 0 and self.policy is not None:
+                policy_stats = self._policy_stats(S, w)
+            self.U = self.U + (w[:, None, None] * eps).sum(dim=0)
+        # X, S, w and ess of the last iteration, the policy entries of the first
+        self.debug.update(policy_stats, n_anneal=torch.tensor(len(self.sigmas)))
 
 
 def make_gamma(
@@ -240,12 +304,34 @@ def make_gamma_refine(
     return RefinedGuidedMPPI(cfg, get_policy(FLOW_CHECKPOINT), round(frac * N), n_refine)
 
 
+def make_dial(
+    N: int = 256, seed: int = 0, n_anneal: int = N_ANNEAL, beta1: float = BETA1, beta2: float = BETA2
+) -> AnnealedMPPI:
+    """Delta: annealed Gaussian MPPI, N rollouts in total over n_anneal iterations"""
+    return AnnealedMPPI(MPPIConfig(N=N, seed=seed), n_anneal, beta1, beta2)
+
+
+def make_dial_gamma(
+    N: int = 256,
+    seed: int = 0,
+    n_anneal: int = N_ANNEAL,
+    beta1: float = BETA1,
+    beta2: float = BETA2,
+    frac: float = POLICY_FRACTION,
+) -> AnnealedMPPI:
+    """Epsilon: delta with the share frac of the first iteration's rollouts from the flow policy (checkpoints/flow.pt)"""
+    cfg = MPPIConfig(N=N, seed=seed)
+    return AnnealedMPPI(cfg, n_anneal, beta1, beta2, get_policy(FLOW_CHECKPOINT), round(frac * N / n_anneal))
+
+
 CONTROLLERS: dict[str, Callable[..., Controller]] = {
     "alpha": make_alpha,
     "expert": make_expert,
     "beta": make_beta,
     "bc": make_bc,
     "gamma": make_gamma,
+    "dial": make_dial,
+    "dial_gamma": make_dial_gamma,
 }
 
 
@@ -369,6 +455,24 @@ def run_checks() -> None:
     print(_summary("alpha", r_alpha))
     same = np.array_equal(r_k0["trajectory"], r_alpha["trajectory"])
     print(f"n_policy = 0 identical to alpha: {same}")
+
+    # One iteration without decay is the plain update
+    cfg = MPPIConfig(N=256, seed=0)
+    r = run_episode(AnnealedMPPI(cfg, 1, math.inf, math.inf), scene)
+    same = np.array_equal(r["trajectory"], r_alpha["trajectory"])
+    print(f"annealed, n_anneal = 1, no decay, identical to alpha: {same}")
+    r = run_episode(AnnealedMPPI(cfg, 1, math.inf, math.inf, get_policy(FLOW_CHECKPOINT), 128), scene)
+    same = np.array_equal(r["trajectory"], runs[0]["trajectory"])
+    print(f"annealed, n_anneal = 1, no decay, n_policy = 128, identical to gamma: {same}")
+
+    print(_summary("dial", run_episode(CONTROLLERS["dial"](N=256, seed=0, n_anneal=2), scene)))
+    c = CONTROLLERS["dial_gamma"](N=256, seed=0, n_anneal=2)
+    print(_guided_summary("dial_gamma", c, run_episode(c, scene)))
+
+    for n_anneal in (2, 4):
+        print(f"sigma for I = {n_anneal}, beta1 = {BETA1:g}, beta2 = {BETA2:g}: first and last action")
+        for j, s in enumerate(annealed_sigma(cfg, n_anneal, BETA1, BETA2)):
+            print(f"  iteration {j + 1} (i = {n_anneal - j}): {s[0, 0, 0]:.4f} {s[0, -1, 0]:.4f}")
 
 
 if __name__ == "__main__":

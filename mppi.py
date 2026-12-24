@@ -258,6 +258,8 @@ def save_episode_gif(scene: Scene, r: dict, path: Path, extra: list[torch.Tensor
             u0 = dbg["plan"][0]
             text = f"step {t}\n$u_0$ = ({u0[0]:+.2f}, {u0[1]:+.2f}) m/s$^2$"
             X, w = (rollout(traj[t], extra[t]) if extra is not None else None), None
+        if int(dbg.get("n_anneal", 1)) > 1:
+            n_policy = None  # annealed MPPI: X is the last iteration, all Gaussian
         frames.append(_render_frame(scene, traj[: t + 1], text, X, w, X_plan, n_policy=n_policy))
 
     outcome = "success" if r["success"] else "collision" if r["collision"] else "timeout"

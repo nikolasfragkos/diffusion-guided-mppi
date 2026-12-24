@@ -1,2 +1,2 @@
 gamma_N,n_euler,gamma_ms,policy_ms,alpha_N,diff_ag,se_ag,alpha_ms,c_star_us,c_fit_us,collect_s,train_s,offline_s,saved_ms,repay_steps,repay_hours_10hz
-64,10,3.7719,2.787,1024,4.3232,14.6339,2.7409,2.9031,2.4232,468.0,112.4,580.4,-1.031,,
+64,10,3.7752,2.7866,1024,4.3232,14.6339,2.7308,2.9027,2.4017,468.0,112.4,580.4,-1.0444,,

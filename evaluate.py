@@ -11,7 +11,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
-from controllers import CONTROLLERS, Controller, PolicyController
+from controllers import CONTROLLERS, N_ANNEAL, Controller, PolicyController
 from cost import step_cost
 from env import RESULTS_DIR, TEST_SEEDS, TRAIN_SEEDS, TUNE_SEEDS, WORLD, Scene, make_scene, run_episode, scene_to_torch, setup_style
 from flow_policy import FlowPolicy
@@ -28,7 +28,8 @@ REPLAY_CHUNK_SEED = 1  # their generator, separate from the controller's
 
 
 SEED_SETS = {"test": TEST_SEEDS, "tune": TUNE_SEEDS}  # --seeds choices
-N_CONTROLLERS = ("alpha", "gamma")  # controllers that take --N
+N_CONTROLLERS = ("alpha", "gamma", "dial", "dial_gamma")  # controllers that take --N
+ANNEAL_CONTROLLERS = ("dial", "dial_gamma")  # controllers that take --anneal
 
 
 def test_scenes() -> list[Scene]:
@@ -252,13 +253,18 @@ def replay(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate a controller on the test or tuning scenes")
     parser.add_argument("--controller", choices=sorted(CONTROLLERS), default="alpha")
-    parser.add_argument("--N", type=int, default=None, help="samples per iteration, alpha and gamma only (default 256)")
+    parser.add_argument("--N", type=int, default=None, help=f"samples per control step, {', '.join(N_CONTROLLERS)} only (default 256)")
+    parser.add_argument(
+        "--anneal", type=int, default=None, help=f"annealing iterations, {' and '.join(ANNEAL_CONTROLLERS)} only (default {N_ANNEAL})"
+    )
     parser.add_argument("--seeds", choices=sorted(SEED_SETS), default="test", help="scene set (default test)")
     parser.add_argument("--n-scenes", type=int, default=None, help="first n scenes of the set (default all)")
     parser.add_argument("--replay", type=int, default=None, metavar="SEED", help="rerun one scene seed and save a GIF")
     args = parser.parse_args()
     if args.N is not None and args.controller not in N_CONTROLLERS:
-        parser.error(f"--N applies to {' and '.join(N_CONTROLLERS)} only")
+        parser.error(f"--N applies to {', '.join(N_CONTROLLERS)} only")
+    if args.anneal is not None and args.controller not in ANNEAL_CONTROLLERS:
+        parser.error(f"--anneal applies to {' and '.join(ANNEAL_CONTROLLERS)} only")
     n_max = len(SEED_SETS[args.seeds])
     if args.n_scenes is None:
         args.n_scenes = n_max
@@ -274,6 +280,9 @@ if __name__ == "__main__":
         run_name = f"{args.controller}_N{params['N']}"
     else:
         params, run_name = {}, args.controller
+    if args.controller in ANNEAL_CONTROLLERS:
+        params["n_anneal"] = args.anneal if args.anneal is not None else N_ANNEAL
+        run_name += f"_I{params['n_anneal']}"
     if args.seeds != "test":
         run_name += f"_{args.seeds}"  # never replaces a test-set row
     make = partial(CONTROLLERS[args.controller], **params)
