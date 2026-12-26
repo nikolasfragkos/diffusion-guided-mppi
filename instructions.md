@@ -525,7 +525,7 @@ With `--regression`:
 
 The expert collides in test scenes 10032 and 10097 because it approaches the wall faster than it can brake within its 1.6 s horizon; failed expert episodes are dropped from the demonstrations.
 
-Used directly as controllers, both policies fail on most test scenes: beta succeeds in 13.5% and BC in 23.0%, against 100% for alpha and 99% for the expert. Nearly all failures are collisions with an obstacle around steps 14-21, at about 3.6 m/s; about half are with the blocker and half with another obstacle, and only BC hits the wall (4 times). Both policies do as badly on training scenes, so this is not a test-set effect: small action errors move the state away from the expert's states, where the policy is worse (the compounding error of Ross et al. 2011). The replays of scenes 10002 and 10000 show the two failure types. In 10002 beta takes the expert's route but descends too slowly and reaches the blocker too high; from step 8 every sampled chunk collides, while the expert could still plan around it until step 13. In 10000 both policies take a route through obstacle 3 that the expert drops after two steps; beta's sampled chunks collide from step 2. In both cases the colliding chunks are visible many steps before the impact, which is what the MPPI cost can filter.
+Used directly as controllers, both policies fail on most test scenes: beta succeeds in 13.5% and BC in 23.0%, against 100% for alpha and 99% for the expert. BC's successes cost 2568.9 +- 240.7 on average, over other scenes than beta's 2244.4 +- 267.8, and its step takes 0.24 ms (default threads). Nearly all failures are collisions with an obstacle around steps 14-21, at about 3.6 m/s; about half are with the blocker and half with another obstacle, and only BC hits the wall (4 times). Both policies do as badly on training scenes, so this is not a test-set effect: small action errors move the state away from the expert's states, where the policy is worse (the compounding error of Ross et al. 2011). The replays of scenes 10002 and 10000 show the two failure types. In 10002 beta takes the expert's route but descends too slowly and reaches the blocker too high; from step 8 every sampled chunk collides, while the expert could still plan around it until step 13. In 10000 both policies take a route through obstacle 3 that the expert drops after two steps; beta's sampled chunks collide from step 2. In both cases the colliding chunks are visible many steps before the impact, which is what the MPPI cost can filter.
 
 Gamma (N = 256) succeeds on all 200 test scenes with a mean cost of 1182.6 +- 18.7, against 1260.3 for alpha and 1164.9 for the expert, in 44.8 steps on average (alpha 46.6, expert 44.7), at about 7 ms per control step. Its mean ESS is 72 (alpha 31) and the policy samples carry 87% of the weight on average: the policy proposes the route and the Gaussian samples refine it or take over when every chunk is bad. It succeeds on 10002 and 10000, the two scenes of the beta replays, because the colliding chunks get no weight. With N = 8 it can still crash where alpha does not: in 10011 the expert-like chunks build up speed (3.6 m/s at the impact, against at most 2.4 m/s for alpha) until, from step 20, none of the 8 samples is collision-free.
 
@@ -685,7 +685,7 @@ Times on the reference machine (I = `n_anneal`; ms per control step; policy, rol
 | dial_gamma | 64 | 10 | 2 | 3.86 | 3.93 | 2.13 | 1.47 | 0.26 | 1772 |
 | dial_gamma | 256 | 10 | 2 | 6.22 | 6.37 | 4.12 | 1.82 | 0.30 | 1790 |
 
-Alpha's fit is t0 = 0.473 ms, c = 2.40 us per rollout. The largest N dominate it, so it is too low for small N: from N = 8 to 256 a rollout costs about 1.9 us on top of about 0.75 ms, which is why alpha's time hardly grows up to N = 64, and from N = 4096 to 8192 about 3.0 us. Rollouts and cost take 87-92% of alpha's step, the policy 65% (N = 8) to 89% (N = 1024) of gamma's with 10 Euler steps. One more Euler step costs about 0.10 ms for beta, 0.26 ms for gamma at N = 64 and 0.66 ms at N = 256. At N = 64 and 256 a second annealing iteration adds about 0.7 ms to alpha's step; at N = 4096, 4 iterations take 1.24 times as long as one.
+Alpha's fit is t0 = 0.473 ms, c = 2.40 us per rollout. The largest N dominate it, so it is too low for small N: from N = 8 to 256 a rollout costs about 1.9 us on top of about 0.75 ms, which is why alpha's time hardly grows up to N = 64, and from N = 4096 to 8192 about 3.0 us. Rollouts and cost take 87-92% of alpha's step, the policy 65% (N = 8) to 89% (N = 1024) of gamma's with 10 Euler steps (74% at N = 64, 83% at N = 256). At equal N gamma takes 3.2 (N = 8) to 9.9 (N = 1024) times as long as alpha. One more Euler step costs about 0.10 ms for beta, 0.26 ms for gamma at N = 64 and 0.66 ms at N = 256. At N = 64 and 256 a second annealing iteration adds about 0.7 ms to alpha's step; at N = 4096, 4 iterations take 1.24 times as long as one.
 
 ### `python experiments/e4_timing.py --spread`
 
@@ -752,7 +752,7 @@ Results:
 
 Break-even: N_alpha = 1024, c* = 2.90 us per rollout, fitted c = 2.40 us. Gamma (N = 64, 10 Euler steps) takes 1.04 ms per step more than that alpha, so the 580 s of offline cost are never repaid in time.
 
-With 10 Euler steps gamma ties with alpha at N = 64 (3.78 ms; +4.8 +- 14.4 against alpha at N = 2048, 4.76 ms) and is cheaper from N = 128 on (5.22 ms; -17.8 +- 4.9 against N = 4096, 8.84 ms, and -11.1 +- 5.0 against N = 8192, 21.05 ms). With 2 steps, N = 256 (2.98 ms) is already cheaper than alpha at N = 1024 (2.73 ms) by 24.4 +- 4.0. The lowest-cost gamma run of a budget is chosen on the same test scenes it is scored on, which favors it slightly.
+With 10 Euler steps gamma ties with alpha at N = 64 (3.78 ms; +4.8 +- 14.4 against alpha at N = 2048, 4.76 ms) and is cheaper from N = 128 on (5.22 ms; -17.8 +- 4.9 against N = 4096, 8.84 ms, and -11.1 +- 5.0 against N = 8192, 21.05 ms). With 2 steps, N = 256 (2.98 ms) is already cheaper than alpha at N = 1024 (2.73 ms) by 24.4 +- 4.0. Among gamma's own runs at N = 256, 5 Euler steps instead of 10 change the cost by +1.1 +- 5.7 (paired) and the time from 8.21 to 4.93 ms; 2 steps cost 16.3 +- 6.3 more. At 20 ms the expert (14.22 ms) fits as well and has the lowest mean cost, 1164.9, with 99.0% success. The lowest-cost gamma run of a budget is chosen on the same test scenes it is scored on, which favors it slightly.
 
 ### `python experiments/e5_dial.py`
 
@@ -928,6 +928,14 @@ Gamma against alpha and delta (2 iterations) at the same N: scenes only one of t
 | 128 | 7 / 0 | 190 | -124.5 +- 77.5 | -33.2 | 96.3% | 14 / 0 |
 | 256 | 6 / 0 | 191 | -121.4 +- 67.5 | -27.6 | 95.3% | 9 / 0 |
 
+What the runs show:
+
+- Gamma succeeds more often than alpha at every N from 4 to 256; the 95% intervals are apart up to N = 64 and overlap from N = 128 on. On the double integrator of E1 gamma never succeeds more often than alpha.
+- How alpha fails: at N = 4, 54 of its 108 failures are collisions with the border and 45 with the gap wall. At N = 64 it no longer hits the gap wall, and 14 of its 18 failures are timeouts. In the replay of 40002 it slows down beside the gap, none of its 64 samples turns through it, and it times out after 200 steps; gamma turns through the gap and reaches the goal in 99 steps.
+- Delta with 2 iterations is below gamma at every N from 4 to 256, worse than alpha at N = 4 and 8 and close to it from N = 16 on.
+- At equal N gamma takes 2.2-4.2 times as long per step as alpha (N = 4 to 256).
+- At nearly equal time, as scenes only gamma solves / only the other solves: gamma N = 64 (4.88 ms) against alpha N = 1024 (4.78 ms) 5 / 1, too few to call; gamma N = 64 with 5 Euler steps (3.61 ms) against delta N = 256 (3.72 ms) 11 / 2; gamma N = 256 (9.55 ms) against delta N = 1024 (9.07 ms) 3 / 0, too few to call. Gamma N = 64 against delta N = 1024, which takes almost twice as long: 4 / 0.
+
 `--plain`, the straight-line goal cost:
 
 | Run | N | Success (95% CI) | Collisions / timeouts | w_policy | Success with the map cost |
@@ -936,6 +944,8 @@ Gamma against alpha and delta (2 iterations) at the same N: scenes only one of t
 | alpha | 256 | 66.5% (59.7-72.7%) | 12 / 55 | - | 95.5% |
 | gamma | 64 | 86.5% (81.1-90.6%) | 19 / 8 | 0.681 | 99.0% |
 | gamma | 256 | 89.5% (84.5-93.0%) | 8 / 13 | 0.702 | 98.5% |
+
+With the straight-line distance the wall is a local minimum of the cost. The policy's observation still holds the direction of the shortest path, so this does not show that gamma works without that information.
 
 ### `python experiments/e6_sample_cost.py`
 
