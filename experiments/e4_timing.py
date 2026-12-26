@@ -26,6 +26,7 @@ from env import (
     PANEL_SIZE,
     RESULTS_DIR,
     TEST_SEEDS,
+    Scene,
     make_scene,
     rollout,
     run_episode,
@@ -134,16 +135,22 @@ def controller_specs() -> list[tuple[dict[str, Any], Callable]]:
     return [({**labels, "n_anneal": labels.get("n_anneal")}, make) for labels, make in specs]
 
 
-def run_timing(seeds: range, rounds: int, threads: int) -> list[dict[str, Any]]:
-    """Time every controller, one episode each in turn per scene and round; one row per controller"""
-    specs = controller_specs()
+def run_timing(
+    seeds: range,
+    rounds: int,
+    threads: int,
+    specs: list[tuple[dict[str, Any], Callable]] | None = None,
+    scene_factory: Callable[[int], Scene] = make_scene,
+) -> list[dict[str, Any]]:
+    """Time every controller of specs (default controller_specs()), one episode each in turn per scene and round; one row per controller"""
+    specs = controller_specs() if specs is None else specs
     all_ms: list[list[float]] = [[] for _ in specs]  # every step
     late_ms: list[list[float]] = [[] for _ in specs]  # steps after the warm-up
     phase_s = [{"policy": 0.0, "rollout": 0.0} for _ in specs]
     t_start = time.perf_counter()
     for i in range(rounds):
         for seed in seeds:
-            scene = make_scene(seed)
+            scene = scene_factory(seed)
             for k, (_, make) in enumerate(specs):
                 c = make(seed=seed)
                 c.profile = True

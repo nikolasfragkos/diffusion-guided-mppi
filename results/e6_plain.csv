@@ -1,0 +1,5 @@
+run,controller,N,n,success_rate,success_ci_low,success_ci_high,successes,collisions,timeouts,mean_w_policy
+plain_alpha_N64,alpha,64,200,0.505,0.4363,0.5735,101,27,72,
+plain_alpha_N256,alpha,256,200,0.665,0.597,0.7268,133,12,55,
+plain_gamma_N64,gamma,64,200,0.865,0.8107,0.9055,173,19,8,0.6808
+plain_gamma_N256,gamma,256,200,0.895,0.8448,0.9303,179,8,13,0.7024

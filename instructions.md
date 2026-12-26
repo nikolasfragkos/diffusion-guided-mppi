@@ -50,6 +50,8 @@ python collect_data.py --env unicycle
 # Policies
 python flow_policy.py
 python flow_policy.py --check-chunks
+python flow_policy.py --env unicycle
+python env_unicycle.py --chunks
 python bc_mse.py
 python bc_mse.py --check-chunks
 python controllers.py --modes
@@ -95,17 +97,21 @@ python experiments/e4_timing.py --report
 # E5
 python experiments/e5_dial.py --tune
 python experiments/e5_dial.py
-# Close every other application before the next line
-python experiments/e4_timing.py
-python experiments/e4_timing.py --report
 python experiments/e5_dial.py --plot-only
 python experiments/e5_dial.py --gifs
 python experiments/e5_dial.py --modes
+# E6 (close every other application before the second line)
+python experiments/e6_unicycle.py
+python experiments/e6_unicycle.py --timing
+python experiments/e6_unicycle.py --plot-only
+python experiments/e6_unicycle.py --gifs
+python experiments/e6_sample_cost.py
+python experiments/e6_unicycle.py --plain
 # Check of the code against the stored CSV files
 python evaluate.py --regression
 ```
 
-The long steps on the reference machine (AMD Ryzen 5 5500U, CPU only): `python collect_data.py` about 7.8 minutes and `--env unicycle` roughly 20 minutes (estimated from single episodes), `python env_unicycle.py --expert` about 1.5 minutes, `python flow_policy.py` about 1.9 minutes, `python bc_mse.py` about 2.0 minutes, `python experiments/e1_samples.py` about 2 minutes for alpha and `--controllers gamma` about 6 minutes, `python experiments/e1_samples.py --split` about 1 minute, `python experiments/e2_ood.py` about 9 minutes, `python experiments/e4_timing.py` about 4 minutes and `--euler` about 2.7 minutes, `python experiments/e5_dial.py --tune` about 1.5 minutes and `--modes` about 1 minute, `python env.py --ood` about 33 s and `python flow_policy.py --toy` about 14 s. The `--plot-only` lines only redraw from the CSV files; `python experiments/e1_samples.py --plot-only` and `python evaluate.py --controller gamma --N 256` repeat results that later or earlier lines also write, and give the same files. The second `python experiments/e4_timing.py`, under E5, repeats the first with the same controllers, delta and epsilon included; `--report` and `--plot-only` after it bring the E4 and E5 figures in line with the last timing.
+The long steps on the reference machine (AMD Ryzen 5 5500U, CPU only): `python collect_data.py` about 7.8 minutes and `--env unicycle` roughly 20 minutes (estimated from single episodes), `python env_unicycle.py --expert` about 1.5 minutes, `python flow_policy.py` about 1.9 minutes, the same with `--env unicycle`, `python bc_mse.py` about 2.0 minutes, `python experiments/e1_samples.py` about 2 minutes for alpha and `--controllers gamma` about 6 minutes, `python experiments/e1_samples.py --split` about 1 minute, `python experiments/e2_ood.py` about 9 minutes, `python experiments/e4_timing.py` about 4 minutes and `--euler` about 2.7 minutes, `python experiments/e5_dial.py --tune` about 1.5 minutes and `--modes` about 1 minute, `python experiments/e6_unicycle.py` roughly 30 minutes (estimated; 9 minutes as five `--only` processes in parallel with one thread each) `--timing` about 4.3 minutes, `--gifs` about 2.3 minutes and `--plain` roughly 7 minutes (estimated; 3 minutes as four processes), `python env.py --ood` about 33 s and `python flow_policy.py --toy` about 14 s. The `--plot-only` lines only redraw from the CSV files; `python experiments/e1_samples.py --plot-only` and `python evaluate.py --controller gamma --N 256` repeat results that later or earlier lines also write, and give the same files.
 
 Every run is seeded: scenes by their seed, controllers by the scene seed (E3: by `E3_SEEDS`), and data splits, network weights, training noise and sampled chunks by fixed generator seeds. On the same machine and PyTorch build the commands reproduce the same numbers, except the milliseconds per control step; other hardware can differ in the last floating-point digits.
 
@@ -199,6 +205,15 @@ Alpha with N = 8, 16, 64 and 256 (`EXPERT_NS`) and the expert (N = 2048, 3 itera
 | expert | 50 | 0 | 0 | 2044.4 |
 
 The mean costs are over different sets of successes, so they do not rank the runs.
+
+### `python env_unicycle.py --chunks`
+
+The unicycle's policy chunks against Gaussian samples, from the start state of the test scenes with two gaps. Needs `checkpoints/flow_unicycle.pt`. A few seconds.
+
+- In each scene it draws 50 chunks (`CHUNKS_N`) and 50 Gaussian samples (sigma = 1 around a zero plan, clamped to the input limits, as MPPI's first update) and rolls them out over the 16 steps. A rollout heads for the gap nearest to its end point.
+- Prints the share of the 50 chunks that head for the more popular gap: mean 95.0% over the 96 scenes, and all 50 agree in 67. The rollouts cover at most 2.95 m, so the nearest gap also depends on the start position.
+- Saves:
+  - `results/e6_gap_chunks.png`: both bundles in the first two of these scenes (40003 and 40004), over the obstacles and the level sets of the distance map.
 
 ### `python cost.py`
 
@@ -386,7 +401,16 @@ The checkpoint `checkpoints/flow.pt` is not in the repository. The training is s
 
 Options:
 
+- `--env {double_integrator, unicycle}`: the robot (default `double_integrator`); see below. Only the training and `--plot-only` accept `unicycle`.
 - `--plot-only`: redraw `results/fm_training.png` from `checkpoints/flow.pt` without training. Panel (b) is recomputed from the saved weights and the held-out episodes of `data/demos.npz`, and gives the same numbers.
+
+### `python flow_policy.py --env unicycle`
+
+The same network and training on `data/demos_unicycle.npz` (run `python collect_data.py --env unicycle` first). The input size comes from the data: 17 observation numbers instead of 18, so `VelocityNet(17, 32)`. 49 of the 989 episodes (2626 pairs) are held out. Best epoch 194, validation loss 0.248 (0.08 in the first tau bin, 0.72 in the last); about 1.9 minutes.
+
+- Saves:
+  - `checkpoints/flow_unicycle.pt` (`UNICYCLE_CHECKPOINT`, not in the repository): the same keys as `checkpoints/flow.pt`, with `act_scale` = [2.0, 1.0]. The controllers use it with `ckpt=UNICYCLE_CHECKPOINT`.
+  - `results/fm_training_unicycle.png`: the two panels of `results/fm_training.png`.
 
 ### `python flow_policy.py --check-chunks`
 
@@ -830,6 +854,122 @@ The annealing temperatures of delta (`make_dial`) on the 20 tuning scenes: beta1
 - The choice is (2, 2), the default: 40/40 successes, mean cost 1293.9, and -12.9 +- 13.9 against (inf, inf), within one SE.
 - Saves `results/e5_tune.csv`: one row for alpha and one per `n_anneal` and pair.
 
+### `python experiments/e6_unicycle.py`
+
+Experiment E6: the controllers on the unicycle, on the 200 gap scenes of `E6_TEST_SEEDS` with the map cost, through `evaluate()`. Every policy comes from `checkpoints/flow_unicycle.pt` (run `python flow_policy.py --env unicycle` first). The runs:
+
+- alpha, gamma and delta (`make_dial` with 2 iterations) for N in {4, 8, 16, 32, 64, 128, 256} (`E6_NS`);
+- alpha with N = 1024, and delta with N = 1024 in 4 iterations;
+- gamma with 5 instead of 10 Euler steps at N = 64 and 256;
+- beta and the expert.
+
+Options:
+
+- `--only RUN ...`: evaluate only these runs, e.g. `--only alpha_N64 gamma_N64_E5 dial_N64_I2`; the report always covers every CSV on disk.
+- `--plot-only`: run nothing, report and redraw the figure from the CSV files. The figure needs `results/e6_timing.csv`, so run this after `--timing`; without it the report is printed and the figure skipped.
+- `--timing`: instead of the experiment, the milliseconds per control step of every run, measured as in `python experiments/e4_timing.py` (one thread, first 20 test scenes, 2 rounds, all controllers in turn). Close every other application first. With `--quick` one scene and one round, nothing saved.
+- `--plain`: instead of the experiment, alpha and gamma with N = 64 and 256 (`E6_PLAIN_NS`) on the same scenes with the straight-line goal cost, W_G * ||p - g||^2, in place of the map cost (`use_map=False`). The policy is the same one, not retrained, and its observation still holds the descent direction of the distance map, so gamma keeps this information while alpha has none of it. Reports success, collisions, timeouts and mean `w_policy`, and no costs, because the costs of the two versions are not comparable. Works with `--only` (e.g. `--plain --only plain_alpha_N64`) and `--plot-only`. About 3 minutes as four `--only` processes in parallel with one thread each.
+- `--gifs`: instead of the experiment, replays of alpha and gamma (N = 64) into `results/e6/replay/`, as `python evaluate.py --replay`, about 2.3 minutes. Both controllers run on the first test seed where alpha timed out and gamma succeeded (40002), where alpha collided and gamma succeeded (40109), and where gamma failed and alpha succeeded (40144). The seeds are read from `results/e6/alpha_N64.csv` and `gamma_N64.csv`. The robot is a triangle pointing along its heading, and the level sets of the distance map are faint lines in the background, 1 m apart. In the printed table `ux` and `uy` are the acceleration and the turning rate, and `wall gap` is the distance to the world border.
+
+The report prints:
+
+- per run the summary of `evaluate.py`, the mean `w_policy`, and the collisions by what was hit, each with its median step: `border` (the world's edge, `wall` in the per-episode files), `gap wall` (a segment of the wall with the gaps) or `extra circle`;
+- per N, gamma against alpha and against delta: the number of scenes only gamma solves and only the other solves; against alpha also, on the scenes both solve, the mean and median cost difference and the share where gamma is cheaper.
+
+Saves:
+
+- `results/e6/<run>.csv`: per-episode rows with the columns of `results/eval/`, for the runs `alpha_N<N>`, `gamma_N<N>`, `gamma_N<N>_E5`, `dial_N<N>_I<I>`, `beta` and `expert`. The times in these files depend on what else was running; use `--timing` for them.
+- `results/e6_unicycle.csv`: one row per run; the comparisons are on gamma's rows.
+- `results/e6/plain_alpha_N<N>.csv`, `results/e6/plain_gamma_N<N>.csv` and `results/e6_plain.csv` (only with `--plain`): the per-episode rows, whose cost column uses the straight-line distance, and one row per run.
+- `results/e6_timing.csv` (only with `--timing`): the columns of `results/e4_timing.csv`.
+- `results/e6_unicycle.png` and `.pdf`: success rate with 95% Wilson intervals, one y axis for three panels. (a) The double integrator of E1, alpha and gamma against N from 8 to 256 (`results/e1_alpha.csv`, `results/e1_gamma.csv`). (b) The unicycle against N, with beta (dotted) and the expert (dashed). (c) The unicycle against the median milliseconds per control step, with gamma at 5 Euler steps as open diamonds. Delta with 4 iterations (N = 1024) is an open square in (b) and (c), not joined to the runs with 2 iterations.
+
+Results on the 200 test scenes. The border, gap wall and extra circle columns count the collisions, with their median step in parentheses; the costs are over different sets of successes; w_policy is the mean over episodes; the median ms are from `results/e6_timing.csv`, one thread:
+
+| Run | N | Success (95% CI) | Collisions / timeouts | Border | Gap wall | Extra circle | Cost of successes | w_policy | Median ms |
+|---|---|---|---|---|---|---|---|---|---|
+| alpha | 4 | 46.0% (39.2-52.9%) | 103 / 5 | 54 (68) | 45 (29) | 4 (8.5) | 2042.6 +- 207.2 | - | 1.47 |
+| alpha | 8 | 65.5% (58.7-71.7%) | 62 / 7 | 52 (73.5) | 7 (28) | 3 (10) | 1892.2 +- 170.9 | - | 1.49 |
+| alpha | 16 | 79.5% (73.4-84.5%) | 27 / 14 | 25 (67) | 1 (24) | 1 (6) | 1935.4 +- 153.6 | - | 1.51 |
+| alpha | 32 | 84.5% (78.8-88.9%) | 13 / 18 | 12 (86) | 0 | 1 (6) | 1903.0 +- 162.8 | - | 1.56 |
+| alpha | 64 | 91.0% (86.2-94.2%) | 4 / 14 | 3 (100) | 0 | 1 (5) | 1802.6 +- 139.9 | - | 1.67 |
+| alpha | 128 | 95.0% (91.0-97.3%) | 1 / 9 | 0 | 0 | 1 (6) | 1831.4 +- 139.8 | - | 1.86 |
+| alpha | 256 | 95.5% (91.7-97.6%) | 1 / 8 | 0 | 0 | 1 (6) | 1770.7 +- 133.8 | - | 2.28 |
+| alpha | 1024 | 97.0% (93.6-98.6%) | 1 / 5 | 0 | 0 | 1 (6) | 1725.5 +- 93.0 | - | 4.78 |
+| gamma | 4 | 68.5% (61.8-74.5%) | 61 / 2 | 5 (64) | 52 (23) | 4 (8) | 1993.1 +- 142.7 | 0.695 | 3.30 |
+| gamma | 8 | 83.0% (77.2-87.6%) | 32 / 2 | 6 (65) | 25 (22) | 1 (5) | 1762.3 +- 112.0 | 0.747 | 3.49 |
+| gamma | 16 | 91.5% (86.8-94.6%) | 15 / 2 | 4 (74.5) | 10 (23.5) | 1 (5) | 1854.9 +- 115.7 | 0.812 | 3.69 |
+| gamma | 32 | 93.5% (89.2-96.2%) | 7 / 6 | 4 (64.5) | 2 (22) | 1 (6) | 1841.9 +- 163.1 | 0.840 | 4.09 |
+| gamma | 64 | 99.0% (96.4-99.7%) | 1 / 1 | 0 | 0 | 1 (6) | 1840.3 +- 109.6 | 0.881 | 4.88 |
+| gamma | 128 | 98.5% (95.7-99.5%) | 1 / 2 | 0 | 0 | 1 (6) | 1822.9 +- 114.8 | 0.889 | 6.41 |
+| gamma | 256 | 98.5% (95.7-99.5%) | 1 / 2 | 0 | 0 | 1 (5) | 1807.9 +- 109.2 | 0.900 | 9.55 |
+| gamma, 5 Euler steps | 64 | 98.5% (95.7-99.5%) | 3 / 0 | 2 (51.5) | 0 | 1 (6) | 1854.6 +- 118.9 | 0.859 | 3.61 |
+| gamma, 5 Euler steps | 256 | 98.5% (95.7-99.5%) | 1 / 2 | 0 | 0 | 1 (6) | 1737.1 +- 99.3 | 0.892 | 6.28 |
+| delta | 4 | 20.0% (15.0-26.1%) | 157 / 3 | 60 (67) | 90 (29) | 7 (13) | 2111.1 +- 282.3 | - | 2.91 |
+| delta | 8 | 54.0% (47.1-60.8%) | 85 / 7 | 57 (70) | 24 (26.5) | 4 (8) | 1950.3 +- 182.8 | - | 2.92 |
+| delta | 16 | 75.5% (69.1-80.9%) | 40 / 9 | 37 (64) | 2 (27.5) | 1 (6) | 1665.3 +- 97.2 | - | 2.96 |
+| delta | 32 | 87.0% (81.6-91.0%) | 14 / 12 | 12 (70) | 0 | 2 (7) | 2118.3 +- 211.2 | - | 3.01 |
+| delta | 64 | 91.0% (86.2-94.2%) | 8 / 10 | 6 (96.5) | 1 (40) | 1 (6) | 1891.3 +- 141.6 | - | 3.11 |
+| delta | 128 | 91.5% (86.8-94.6%) | 5 / 12 | 4 (93.5) | 0 | 1 (6) | 1817.5 +- 133.4 | - | 3.33 |
+| delta | 256 | 94.0% (89.8-96.5%) | 2 / 10 | 1 (81) | 0 | 1 (5) | 1825.7 +- 139.0 | - | 3.72 |
+| delta, 4 iterations | 1024 | 97.0% (93.6-98.6%) | 1 / 5 | 0 | 0 | 1 (6) | 1828.1 +- 120.2 | - | 9.07 |
+| beta | - | 23.0% (17.7-29.3%) | 154 / 0 | 2 (86.5) | 127 (21) | 25 (10) | 3150.6 +- 343.3 | - | 1.45 |
+| expert | 2048 | 98.5% (95.7-99.5%) | 1 / 2 | 0 | 0 | 1 (6) | 1746.1 +- 99.7 | - | 24.46 |
+
+Gamma against alpha and delta (2 iterations) at the same N: scenes only one of them solves, and the cost difference on the scenes gamma and alpha both solve:
+
+| N | Only gamma / only alpha | Both | Mean gamma - alpha | Median | Gamma cheaper | Only gamma / only delta |
+|---|---|---|---|---|---|---|
+| 4 | 56 / 11 | 81 | -327.7 +- 137.6 | -147.0 | 91.4% | 100 / 3 |
+| 8 | 43 / 8 | 123 | -425.7 +- 159.3 | -111.5 | 95.1% | 61 / 3 |
+| 16 | 30 / 6 | 153 | -322.6 +- 99.6 | -83.9 | 96.1% | 36 / 4 |
+| 32 | 26 / 8 | 161 | -207.8 +- 84.3 | -61.2 | 98.1% | 19 / 6 |
+| 64 | 17 / 1 | 181 | -200.0 +- 78.1 | -43.1 | 96.7% | 17 / 1 |
+| 128 | 7 / 0 | 190 | -124.5 +- 77.5 | -33.2 | 96.3% | 14 / 0 |
+| 256 | 6 / 0 | 191 | -121.4 +- 67.5 | -27.6 | 95.3% | 9 / 0 |
+
+`--plain`, the straight-line goal cost:
+
+| Run | N | Success (95% CI) | Collisions / timeouts | w_policy | Success with the map cost |
+|---|---|---|---|---|---|
+| alpha | 64 | 50.5% (43.6-57.4%) | 27 / 72 | - | 91.0% |
+| alpha | 256 | 66.5% (59.7-72.7%) | 12 / 55 | - | 95.5% |
+| gamma | 64 | 86.5% (81.1-90.6%) | 19 / 8 | 0.681 | 99.0% |
+| gamma | 256 | 89.5% (84.5-93.0%) | 8 / 13 | 0.702 | 98.5% |
+
+### `python experiments/e6_sample_cost.py`
+
+A projection from E6, not an experiment: which success rate each controller could reach within one control period (`BUDGET_MS`, 100 ms) if simulating one sample were more expensive, as with a heavier simulator. It runs no episode and no timing; it reads the per-episode files in `results/e6/` and `results/e6_timing.csv`, so run `python experiments/e6_unicycle.py` and its `--timing` first.
+
+- A sample is assumed to cost c ms, so a control step takes `fixed_ms` + c * N. `fixed_ms` is the measured `policy_ms` + `other_ms` of that run; c * N replaces the measured `rollout_ms`. The cost is therefore proportional to the number of samples, with no gain from simulating them in a batch.
+- For alpha, delta (2 iterations, 4 at N = 1024) and gamma (10 Euler steps), the largest N that was run and fits the budget, with the success rate measured in E6 for that run. Nothing is interpolated between the values of N. Beta simulates nothing, so its success rate doesn't depend on c.
+- Today's c is the slope of a line fitted to alpha's `rollout_ms` against N.
+
+Prints the table for today's c and c = 0.1, 1, 2, 5, 10 and 20 ms, with the speed against real time (H * DT / c), then per controller the smallest N with at least 90% success and the largest c at which it still fits. Saves:
+
+- `results/e6_sample_cost.csv`: one row per c and controller; `sample_ms` is c, `step_ms` is `fixed_ms` + c * N, and `min_N_90` and `max_sample_ms_90` repeat the 90% limit of the controller.
+- `results/e6_sample_cost.png` and `.pdf`: (a) the N that fits and (b) its success rate with 95% Wilson bands, against c; the vertical line is today's c.
+
+The success rates are measured; every cost per sample except today's is assumed.
+
+| ms per sample | Speed against real time | Alpha: N, success | Delta: N, success | Gamma: N, success |
+|---|---|---|---|---|
+| 0.0029 (today) | 551315 | 1024, 97.0% | 1024, 97.0% | 256, 98.5% |
+| 0.1 | 16000 | 256, 95.5% | 256, 94.0% | 256, 98.5% |
+| 1 | 1600 | 64, 91.0% | 64, 91.0% | 64, 99.0% |
+| 2 | 800 | 32, 84.5% | 32, 87.0% | 32, 93.5% |
+| 5 | 320 | 16, 79.5% | 16, 75.5% | 16, 91.5% |
+| 10 | 160 | 8, 65.5% | 8, 54.0% | 8, 83.0% |
+| 20 | 80 | 4, 46.0% | 4, 20.0% | 4, 68.5% |
+
+| Controller | Smallest N with at least 90% | Success (95% CI) | Largest ms per sample |
+|---|---|---|---|
+| alpha | 64 | 91.0% (86.2-94.2%) | 1.56 |
+| delta | 64 | 91.0% (86.2-94.2%) | 1.56 |
+| gamma | 16 | 91.5% (86.8-94.6%) | 6.11 |
+
+The N are powers of 2, so the 90% limits are coarse, and all three intervals include 90%.
+
 ### Files in `results/`
 
 Every file in `results/` and the command that makes it:
@@ -849,6 +989,8 @@ Every file in `results/` and the command that makes it:
 | `demo_chunks_unicycle.png` | `python collect_data.py --env unicycle --check` |
 | `fm_toy.png` | `python flow_policy.py --toy` |
 | `fm_training.png` | `python flow_policy.py` (or `--plot-only` after it) |
+| `fm_training_unicycle.png` | `python flow_policy.py --env unicycle` (after `python collect_data.py --env unicycle`) |
+| `e6_gap_chunks.png` | `python env_unicycle.py --chunks` (after `python flow_policy.py --env unicycle`) |
 | `fm_chunks.png` | `python flow_policy.py --check-chunks` (after `python flow_policy.py`) |
 | `bc_training.png` | `python bc_mse.py` |
 | `bc_chunks.png` | `python bc_mse.py --check-chunks` (after `python bc_mse.py`) |
@@ -880,7 +1022,7 @@ Every file in `results/` and the command that makes it:
 | `e2/replay/<condition>_beta_10000.gif`, `e2/replay/<condition>_gamma_10000.gif` and their `_last10.png` for condition in {many, large, rotated}; `e2/replay/rotated_gamma_10032.gif`, `e2/replay/rotated_alpha_10032.gif` and their `_last10.png` | `python experiments/e2_ood.py --gifs` (after `python experiments/e2_ood.py`) |
 | `e3/<controller>_lam<lambda>.csv` for controller in {alpha, gamma} and lambda in {0.01, 0.1, 1, 10, 100}, `e3/refine1_lam1.csv`, `e3/refine2_lam1.csv`, `e3_modes.csv`, `e3_lambda.png`, `e3_lambda.pdf`, `e3_averaging.png`, `e3_averaging.pdf` | `python experiments/e3_modes.py` (after `python flow_policy.py`) |
 | `e3_modes.csv`, `e3_lambda.png`, `e3_lambda.pdf`, `e3_averaging.png`, `e3_averaging.pdf` from the CSVs on disk | `python experiments/e3_modes.py --plot-only` |
-| `e4_timing.csv` | `python experiments/e4_timing.py` (after `python flow_policy.py`; run again under E5) |
+| `e4_timing.csv` | `python experiments/e4_timing.py` (after `python flow_policy.py`) |
 | `e4/beta_E<k>.csv`, `e4/gamma_N<N>_E<k>.csv` for k in {1, 2, 5} and N in {64, 256}, `e4_euler.csv` | `python experiments/e4_timing.py --euler` (after the test-set runs alpha_N64, alpha_N256, gamma_N64, gamma_N256 and beta, and `python experiments/e4_timing.py`) |
 | `eval/alpha_N<N>.csv` for N in {2048, 4096, 8192} and their rows in `eval_summary.csv` | `python evaluate.py --controller alpha --N <N>` |
 | `e4_budget.csv`, `e4_offline.csv`, `e4_pareto.png`, `e4_pareto.pdf`, `e4_phases.png`, `e4_phases.pdf` | `python experiments/e4_timing.py --report` (after every other E4 command, the alpha runs above, E1 and the expert) |
@@ -889,3 +1031,9 @@ Every file in `results/` and the command that makes it:
 | `e5_dial.csv`, `e5_dial.png`, `e5_dial.pdf` from the CSVs on disk | `python experiments/e5_dial.py --plot-only` |
 | `e5/replay/rotated_dialgamma_10032.gif`, `e5/replay/rotated_dial_10032.gif`, `e5/replay/dial_N64_I2_10000.gif`, `e5/replay/dialgamma_N64_I2_10000.gif` and their `_last10.png` | `python experiments/e5_dial.py --gifs` (after `python flow_policy.py`) |
 | `e5_modes.csv` | `python experiments/e5_dial.py --modes` (after `python experiments/e3_modes.py`) |
+| `e6/<run>.csv`, `e6_unicycle.csv` | `python experiments/e6_unicycle.py` (after `python flow_policy.py --env unicycle`) |
+| `e6_timing.csv` | `python experiments/e6_unicycle.py --timing` (after `python flow_policy.py --env unicycle`) |
+| `e6_unicycle.png`, `e6_unicycle.pdf` | `python experiments/e6_unicycle.py --plot-only` (after the two lines above and `python experiments/e1_samples.py`) |
+| `e6/replay/<run>_<seed>.gif` and `_last10.png` for run in {alpha_N64, gamma_N64} and seed in {40002, 40109, 40144} | `python experiments/e6_unicycle.py --gifs` (after `python experiments/e6_unicycle.py`) |
+| `e6_sample_cost.csv`, `e6_sample_cost.png`, `e6_sample_cost.pdf` | `python experiments/e6_sample_cost.py` (after `python experiments/e6_unicycle.py` and its `--timing`) |
+| `e6/plain_<run>.csv` for run in {alpha_N64, alpha_N256, gamma_N64, gamma_N256}, `e6_plain.csv` | `python experiments/e6_unicycle.py --plain` (after `python flow_policy.py --env unicycle`) |

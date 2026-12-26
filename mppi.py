@@ -9,15 +9,20 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from matplotlib.axes import Axes
+from matplotlib.patches import Polygon
 
 from cost import step_cost, trajectory_cost
 from env import (
     COLOR_TRAJ,
     DT,
     H,
+    LEVEL_ALPHA,
     PALETTE,
     PANEL_SIZE,
     RESULTS_DIR,
+    ROBOT_LENGTH,
+    ROBOT_WIDTH,
     TUNE_SEEDS,
     WORLD,
     XLABEL,
@@ -36,6 +41,7 @@ from env import (
     scene_to_torch,
     setup_style,
 )
+from env_unicycle import UNICYCLE, plot_levels
 
 
 @dataclass
@@ -183,6 +189,23 @@ GIF_DPI = 100
 WORLD_HALF = WORLD / 2
 
 
+def _plot_robot(ax: Axes, scene: Scene, x: torch.Tensor) -> None:
+    """The robot at state x [4]: a triangle along theta for the unicycle, otherwise a disc"""
+    style = {"facecolor": PALETTE[2], "edgecolor": "black", "linewidth": 0.8, "zorder": 6}
+    if scene.robot.name == UNICYCLE.name:  # by name, as in encode_obs
+        px, py, theta = x[:3].tolist()
+        forward = np.array([math.cos(theta), math.sin(theta)])
+        side = np.array([-forward[1], forward[0]])
+        tail = np.array([px, py]) - ROBOT_LENGTH / 3 * forward  # the position is the centroid
+        corners = [tail + ROBOT_LENGTH * forward, tail + ROBOT_WIDTH / 2 * side, tail - ROBOT_WIDTH / 2 * side]
+        ax.add_patch(Polygon(corners, **style))
+    else:
+        ax.plot(
+            *x[:2].tolist(), "o", markersize=7, markerfacecolor=style["facecolor"],
+            markeredgecolor=style["edgecolor"], markeredgewidth=style["linewidth"], zorder=style["zorder"],
+        )
+
+
 def _render_frame(
     scene: Scene,
     path_xy: torch.Tensor,
@@ -195,12 +218,15 @@ def _render_frame(
 ) -> np.ndarray:
     """Draw one GIF frame and return it as an [height, width, 3] uint8 array
 
-    With n_policy (guided MPPI) the first n_policy samples are policy samples, drawn in PALETTE[1], the rest Gaussian
+    With n_policy (guided MPPI) the first n_policy samples are policy samples, drawn in PALETTE[1], the rest Gaussian;
+    a scene with a distance map gets its level sets in the background
     """
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(GIF_SIZE, GIF_SIZE), dpi=GIF_DPI, layout="constrained")
     plot_scene(ax, scene)
+    if scene.dist is not None:
+        plot_levels(ax, scene, float(scene.dist.values.max()), LEVEL_ALPHA)
     if n_policy is not None:
         for lo, hi, color in ((0, n_policy, PALETTE[1]), (n_policy, len(X), COLOR_TRAJ)):
             if hi == lo:
@@ -219,10 +245,7 @@ def _render_frame(
     if X_plan is not None:
         plot_trajectory(ax, X_plan, color=PALETTE[2], linewidth=2.2, zorder=5)
     plot_trajectory(ax, path_xy, color="black", linewidth=1.4, zorder=4.5)
-    ax.plot(
-        *path_xy[-1, :2].tolist(), "o", markersize=7, markerfacecolor=PALETTE[2],
-        markeredgecolor="black", markeredgewidth=0.8, zorder=6,
-    )
+    _plot_robot(ax, scene, path_xy[-1])
     if collision:
         mark_collision(ax, path_xy[-1])
     top = scene.goal[1] < WORLD_HALF  # text box in the right corner away from the goal

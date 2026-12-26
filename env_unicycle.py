@@ -14,6 +14,7 @@ from cost import SAFETY_MARGIN
 from env import (
     BORDER_MARGIN,
     CMAP_DENSITY,
+    COLOR_SAMPLE,
     COLOR_START,
     DT,
     E6_TEST_SEEDS,
@@ -22,6 +23,7 @@ from env import (
     HEADING_LENGTH,
     MAX_SCENE_TRIES,
     MAX_TRIES,
+    PALETTE,
     WORLD,
     Robot,
     Scene,
@@ -67,6 +69,8 @@ WALL_CHECK_STEP = 0.01  # m, distance between the checked points on the wall's c
 FIGURE_SCENES = 4  # first test seeds in the figure
 FIGURE_N = 64  # samples of alpha in the figure
 EXPERT_NS = (8, 16, 64, 256)  # --expert: samples of alpha
+CHUNKS_N = 50  # --chunks: policy chunks and Gaussian samples per scene
+CHUNKS_SEED = 0  # --chunks: generator of every scene
 
 
 def unicycle_step(x: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
@@ -296,12 +300,23 @@ def plot_heading(ax: Axes, scene: GapScene) -> None:
     )
 
 
-def plot_levels(ax: Axes, scene: GapScene, top: float):
+def plot_levels(ax: Axes, scene: GapScene, top: float, alpha: float = 1.0):
     """Level sets of the distance map every LEVEL_STEP m, colored from 0 to top; returns a mappable for a colorbar"""
     axis = np.linspace(0.0, WORLD, MAP_SIZE)
     values = np.ma.masked_where(scene.distance_map.blocked, scene.distance_map.values.numpy())
     levels = np.arange(LEVEL_STEP, top + LEVEL_STEP / 2, LEVEL_STEP)
-    return ax.contour(axis, axis, values.T, levels=levels, cmap=CMAP_DENSITY, linewidths=0.7, zorder=1)
+    return ax.contour(axis, axis, values.T, levels=levels, cmap=CMAP_DENSITY, linewidths=0.7, alpha=alpha, zorder=1)
+
+
+def add_scale_and_legend(fig, axes, levels, names: tuple[str, ...]) -> None:
+    """Colorbar of the level sets, and one legend below the panels with the named entries found in any panel"""
+    found = {}
+    for ax in axes:
+        found.update(zip(*reversed(ax.get_legend_handles_labels())))
+    names = [n for n in names if n in found]
+    fig.colorbar(levels, ax=axes, label="path length to the goal (m)", aspect=20, shrink=0.7)
+    fig.set_figheight(fig.get_figheight() + 0.3)
+    fig.legend([found[n] for n in names], names, loc="outside lower center", ncols=len(names))
 
 
 def check_dynamics() -> None:
@@ -376,13 +391,7 @@ def report_scenes() -> None:
         plot_trajectory(ax, r["trajectory"], label="MPPI trajectory")
         if r["collision"]:
             mark_collision(ax, r["trajectory"][-1])
-    found = {}
-    for ax in axes:
-        found.update(zip(*reversed(ax.get_legend_handles_labels())))
-    names = [n for n in ("start", "goal", "MPPI trajectory", "collision") if n in found]
-    fig.colorbar(levels, ax=axes, label="path length to the goal (m)", aspect=20, shrink=0.7)
-    fig.set_figheight(fig.get_figheight() + 0.3)
-    fig.legend([found[n] for n in names], names, loc="outside lower center", ncols=len(names))
+    add_scale_and_legend(fig, axes, levels, ("start", "goal", "MPPI trajectory", "collision"))
     save_figure(fig, "e6_scenes")
 
 
@@ -414,12 +423,58 @@ def report_expert() -> None:
         print("  no timeouts")
 
 
+def report_chunks() -> None:
+    """Policy chunks against Gaussian samples from the start of the two-gap test scenes: results/e6_gap_chunks.png and the gap they head for"""
+    from flow_policy import UNICYCLE_CHECKPOINT, load_policy
+    from mppi import MPPIConfig
+    from obs import encode_obs
+
+    policy, cfg = load_policy(UNICYCLE_CHECKPOINT), MPPIConfig()
+    u_max = torch.tensor(UNICYCLE.u_max)
+
+    def bundles(scene: GapScene) -> tuple[torch.Tensor, torch.Tensor]:
+        """CHUNKS_N policy chunks and CHUNKS_N Gaussian samples around a zero plan, rolled out from the start, [N, H+1, 4]"""
+        x0 = scene.initial_state()
+        gen = torch.Generator().manual_seed(CHUNKS_SEED)
+        chunks = policy.chunks(encode_obs(x0, scene), CHUNKS_N, gen)
+        gaussian = (cfg.sigma * torch.randn(CHUNKS_N, cfg.H, 2, generator=gen)).clamp(-u_max, u_max)
+        x0 = torch.as_tensor(x0, dtype=torch.float32)
+        return rollout(x0, chunks, UNICYCLE.step), rollout(x0, gaussian, UNICYCLE.step)
+
+    scenes = [sc for sc in map(make_gap_scene, E6_TEST_SEEDS) if len(sc.gaps) == 2]
+    results = [bundles(sc) for sc in scenes]
+    shares = []
+    for scene, (X, _) in zip(scenes, results):
+        gaps = torch.tensor(scene.gaps, dtype=torch.float32)[:, :2]
+        nearest = torch.cdist(X[:, -1, :2], gaps).argmin(dim=1)  # gap nearest to the end of each rollout
+        shares.append(float(torch.bincount(nearest, minlength=2).max()) / CHUNKS_N)
+    print(f"{len(scenes)} test scenes with two gaps, {CHUNKS_N} policy chunks each from the start")
+    print(f"share of the chunks that head for the more popular gap: mean {np.mean(shares):.1%}, "
+          f"all {CHUNKS_N} agree in {sum(s == 1.0 for s in shares)} scenes")
+
+    setup_style()
+    shown = scenes[:2]
+    fig, axes = scene_figure(shown, [f"seed {sc.seed}" for sc in shown])
+    top = max(float(sc.distance_map.values.max()) for sc in shown)
+    for ax, scene, (X, X_gauss) in zip(axes, shown, results):
+        levels = plot_levels(ax, scene, top)
+        for k in range(CHUNKS_N):
+            plot_trajectory(ax, X_gauss[k], color=COLOR_SAMPLE, linewidth=0.7, alpha=0.7, zorder=3, label="Gaussian sample")
+            plot_trajectory(ax, X[k], color=PALETTE[2], linewidth=0.7, alpha=0.7, zorder=3.5, label="policy chunk")
+        plot_heading(ax, scene)
+    add_scale_and_legend(fig, axes, levels, ("start", "goal", "policy chunk", "Gaussian sample"))
+    save_figure(fig, "e6_gap_chunks")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Unicycle and gap scenes: dynamics, wall and scene checks")
     parser.add_argument("--expert", action="store_true", help="alpha and the expert on the E6 tuning scenes, saves nothing")
+    parser.add_argument("--chunks", action="store_true", help="policy chunks and Gaussian samples on the test scenes with two gaps")
     args = parser.parse_args()
     if args.expert:
         report_expert()
+    elif args.chunks:
+        report_chunks()
     else:
         check_dynamics()
         report_scenes()

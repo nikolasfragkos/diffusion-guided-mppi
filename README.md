@@ -50,7 +50,7 @@ On the mirror-symmetric scene, 46 of 50 flow-policy chunks from the start end ab
 
 ## Results
 
-(α) Gaussian MPPI, (β) flow policy alone, (γ) guided MPPI with half of its samples from the policy, (δ) annealed Gaussian MPPI, (ε) annealed MPPI with policy samples in its first iteration (E5). All rows use the same 200 test scenes, which were never used for tuning; every episode gets a fresh controller seeded by its scene seed. Times are per control step on an AMD Ryzen 5 5500U, CPU only, with PyTorch's default threads (E4 times one thread).
+(α) Gaussian MPPI, (β) flow policy alone, (γ) guided MPPI with half of its samples from the policy, (δ) annealed Gaussian MPPI, (ε) annealed MPPI with policy samples in its first iteration (E5). All rows use the same 200 test scenes, which were never used for tuning; every episode gets a fresh controller seeded by its scene seed. Times are per control step on an AMD Ryzen 5 5500U, CPU only, with PyTorch's default threads (E4 and E6 times one thread).
 
 | Controller | Success | Mean cost of successes | ms per control step |
 |---|---|---|---|
@@ -120,11 +120,37 @@ Can a better sampler without learning replace the policy? (δ) splits the same N
 - At equal time the advantage of learning mostly disappears, because Gaussian samples are cheap. Near 5 ms, (γ) with N = 256 and 5 Euler steps is cheaper than (δ) with N = 1024 and I = 4 by only 15.1 ± 10.7. With N = 4096 and I = 4 (10.98 ms), (δ) is cheaper than (γ) with N = 256 (8.21 ms) by 15.2 ± 6.4 and level with the expert (14.2 ms; −3.2 ± 5.2), with 99.0% success against 100% for (γ).
 - On the rotated scenes with N = 64 and I = 2, (δ) succeeds on 99.5% and (ε) on 98.5%, against 96.5% for (γ), whose failures include 2 stalls near the goal; neither (δ) nor (ε) times out. The 95% intervals of (γ) and (ε) overlap. (ε) keeps (γ)'s cost there (+1.8 ± 18.5), and (δ) costs 24.4 ± 10.2 more than (γ).
 
+### E6: a harder problem
+
+The robot is now a unicycle that cannot stop (1-2 m/s, turning radius 1-2 m), and a wall with one or two gaps of 0.6-0.8 m separates it from the goal. The goal cost uses the length of the shortest path around the obstacles, the policy is trained on 989 expert episodes of this problem, and the results are on 200 new test scenes.
+
+<p align="center"><img src="results/e6_unicycle.png" width="860" alt="E6: success against N on both problems, and against time per step on the unicycle"></p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="results/e6/replay/alpha_N64_40002.gif" width="340" alt="Gaussian MPPI on gap scene 40002"><br>(α) seed 40002, N = 64: drives past the gap and times out after 200 steps.</td>
+    <td align="center" width="50%"><img src="results/e6/replay/gamma_N64_40002.gif" width="340" alt="Guided MPPI on gap scene 40002"><br>(γ) seed 40002, N = 64: turns through the gap and reaches the goal in 99 steps.</td>
+  </tr>
+</table>
+
+- Success against N: on the double integrator (γ) never succeeds more often than (α) (90.5% against 96.0% at N = 8, both 100% at N = 64). On the unicycle it does at every N from 4 to 256: 68.5% against 46.0% at N = 4, and 99.0% against 91.0% at N = 64, where 17 scenes are solved only by (γ) and 1 only by (α).
+- How (α) fails: at N = 4 it hits the world border (54 of 108 failures) or the wall (45). At N = 64 it no longer hits the wall, and 14 of its 18 failures are timeouts. In the GIF it slows down beside the gap, but none of its 64 samples turns through it; the policy proposes that turn to (γ).
+- (δ) with 2 iterations stays below (γ) at every N from 4 to 256: 20.0% at N = 4, 91.0% at 64 and 94.0% at 256. It is worse than (α) at N = 4 and 8 and close to it from N = 16 on. With N = 1024 and 4 iterations it reaches 97.0% in 9.07 ms, against 99.0% in 4.88 ms for (γ) with N = 64, a difference of 4 scenes.
+- With the straight-line distance as goal cost, the wall is a local minimum: at N = 64, (α) falls from 91.0% to 50.5% and (γ) from 99.0% to 86.5%. The policy was not retrained and its observation still holds the direction of the shortest path, so this does not show (γ) working without that information.
+
+#### If samples were expensive
+
+<p align="center"><img src="results/e6_sample_cost.png" width="700" alt="E6: samples that fit in 100 ms and their success rate against an assumed cost per sample"></p>
+
+The success rates and the time a step takes besides its rollouts are measured in E6; the cost per sample is assumed, and so is that a step's rollouts take N times this cost and that success depends only on N. Within a control period of 100 ms, (γ) then keeps at least 90% success up to 6.1 ms per sample (N = 16) and (α) up to 1.6 ms (N = 64).
+
 ## Findings and limitations
 
 - The policy alone fails even on scenes like its training data: 13.5% success for (β) and 23.0% for BC on the test scenes, nearly all collisions around steps 14-21 at about 3.6 m/s, and the same on training scenes. Small action errors compound (Ross et al. 2011); inside MPPI the same policy succeeds on all 200 test scenes.
-- Guided MPPI needs 2.6-4.8 times the CPU time per step of Gaussian MPPI at the same N (3.2-9.9 times on one thread), because every policy sample is a 10-step Euler integration. At equal time it only ties with Gaussian MPPI at N = 64 (3.78 ms) and is cheaper from N = 128 on (5.22 ms), even than (α) with N = 8192 (21.1 ms, by 11.1 ± 5.0); with 2 Euler steps the advantage starts at about 3 ms.
-- At very small N the policy can mislead the controller: with N = 8, (γ) succeeds on 90.5% of the test scenes against 96.0% for (α). In scene 10011 the policy's chunks build up speed (3.6 m/s at the impact, against at most 2.4 m/s for (α)) until, from step 20, none of the 8 samples is collision-free.
+- Guided MPPI needs 2.6-4.8 times the CPU time per step of Gaussian MPPI at the same N (3.2-9.9 times on one thread), because every policy sample is a 10-step Euler integration. At equal time it only ties with Gaussian MPPI at N = 64 (3.78 ms) and is cheaper from N = 128 on (5.22 ms), even than (α) with N = 8192 (21.1 ms, by 11.1 ± 5.0); with 2 Euler steps the advantage starts at about 3 ms (E4). On the unicycle the factor is 2.2-4.2 (one thread, N = 4 to 256), and at equal time the lead in success is too small to call: 99.0% for (γ) with N = 64 (4.88 ms) against 97.0% for (α) with N = 1024 (4.78 ms), 5 scenes against 1 (E6).
+- At very small N the policy can mislead the controller on the double integrator: with N = 8, (γ) succeeds on 90.5% of the test scenes against 96.0% for (α). In scene 10011 the policy's chunks build up speed (3.6 m/s at the impact, against at most 2.4 m/s for (α)) until, from step 20, none of the 8 samples is collision-free. Such an N also saves little time, 2.46 ms against 3.78 ms at N = 64 (E4). On the unicycle the policy helps most at small N: 83.0% against 65.5% at N = 8 (E6).
+- Learning or annealing: at equal samples learning wins, in cost in E5 (113.3 ± 15.6 cheaper than (α) at N = 64, against 35.5 ± 9.9 for (δ)) and in success in E6 (99.0% against 91.0%). At equal time the lead mostly disappears in E5 (15.1 ± 10.7 near 5 ms); in E6 it holds near 3.6 ms (98.5% for (γ) with N = 64 and 5 Euler steps, 94.0% for (δ) with N = 256) and is too small to call near 9 ms (98.5% against 97.0%).
+- The cost per sample in E6 is a projection, not a measurement: no expensive simulator was run, batching is ignored, and the 90% limits rest on N in powers of 2 with intervals that include 90%.
 - (γ) can stall near the goal on shifted scenes: in rotated scene 10032 the robot stops 0.343 m from the goal (success radius 0.3 m) from step 44 on. The policy chunks propose to hold still, take 95% of the weight and differ in cost by about 0.5-0.9, below λ = 1; (α) succeeds on the same scene in 54 steps.
 - With flat weights (λ = 10 and 100) (γ) follows the majority of the policy's chunks rather than the cheaper side (94.8% and 98.1% left passes in E3), and pick and refine, which avoids averaging, costs more than (γ) (+5.4 ± 1.1 with 1 refinement iteration, +6.0 ± 1.1 with 2).
 
@@ -177,6 +203,14 @@ Then, from the repository root with the environment active, in this order (times
 | E4, large N for Gaussian MPPI | `python evaluate.py --N 2048`, then with `--N 4096` and `--N 8192` | - |
 | E4, comparison and figures | `python experiments/e4_timing.py --report` | a few seconds |
 | E5 | `python experiments/e5_dial.py` | - |
+| E6, demonstrations (`data/demos_unicycle.npz`) | `python collect_data.py --env unicycle` | roughly 20 min (estimated) |
+| E6, policy (`checkpoints/flow_unicycle.pt`) | `python flow_policy.py --env unicycle` | about 1.9 min |
+| E6 | `python experiments/e6_unicycle.py` | roughly 30 min (estimated) |
+| E6, times (idle machine) | `python experiments/e6_unicycle.py --timing` | about 4.3 min |
+| E6, figure | `python experiments/e6_unicycle.py --plot-only` | about 6 s |
+| E6, replays | `python experiments/e6_unicycle.py --gifs` | about 2.3 min |
+| E6, straight-line goal cost | `python experiments/e6_unicycle.py --plain` | roughly 7 min (estimated) |
+| E6, projection for expensive samples | `python experiments/e6_sample_cost.py` | about 3 s |
 
 Every script, option, seed range and output file, and the order that reproduces every result in `results/`, are in [instructions.md](instructions.md).
 
@@ -187,13 +221,14 @@ env.py               scenes, dynamics, collision check, seed ranges, plot style
 env_unicycle.py      unicycle with a minimum speed and scenes with a wall and narrow gaps
 cost.py              shared step and trajectory cost
 mppi.py              Gaussian MPPI and the expert configuration
-obs.py               observation of the learned policies (18 numbers)
-collect_data.py      expert demonstrations -> data/demos.npz
+obs.py               observation of the learned policies (18 numbers, 17 for the unicycle)
+collect_data.py      expert demonstrations -> data/demos.npz, data/demos_unicycle.npz
 flow_policy.py       conditional flow matching: network, training, FlowPolicy
 bc_mse.py            behavior-cloning baseline (MSE)
 controllers.py       controller interface and the factories of alpha to epsilon, BC and the expert
 evaluate.py          test-set evaluation and episode replays
-experiments/         e1_samples.py, e2_ood.py, e3_modes.py, e4_timing.py, e5_dial.py
+experiments/         e1_samples.py, e2_ood.py, e3_modes.py, e4_timing.py, e5_dial.py,
+                     e6_unicycle.py, e6_sample_cost.py
 results/             figures, GIFs and CSV files
 instructions.md      every script, option, seed range and output file
 requirements.txt     Python dependencies

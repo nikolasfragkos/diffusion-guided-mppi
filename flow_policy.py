@@ -4,6 +4,7 @@ import argparse
 import copy
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -46,7 +47,9 @@ EPOCHS = 200  # full training run
 TAU_BINS = 10  # bins of the validation loss over tau
 CHECKPOINT_DIR = Path(__file__).resolve().parent / "checkpoints"
 FLOW_CHECKPOINT = CHECKPOINT_DIR / "flow.pt"
+UNICYCLE_CHECKPOINT = CHECKPOINT_DIR / "flow_unicycle.pt"
 DEMOS = DATA_DIR / "demos.npz"
+UNICYCLE_DEMOS = DATA_DIR / "demos_unicycle.npz"
 CHECK_PAIRS = 500  # --check-chunks: held-out pairs
 CHECK_SEED = 0  # --check-chunks: pair choice and sampling noise
 NEAR_BLOCKER = 2.0  # m, --check-chunks figure: states within this distance of the blocker's edge
@@ -66,6 +69,21 @@ TOY_LIM = 3.5  # axis limit of the toy plots
 
 Velocity = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]  # (obs, a, tau) -> [B, act_dim]
 BatchLoss = Callable[[nn.Module, torch.Tensor, torch.Tensor, torch.Generator], torch.Tensor]  # -> [B]
+
+
+@dataclass(frozen=True)
+class TrainEnv:
+    """Files of the policy of one robot"""
+
+    demos: Path
+    checkpoint: Path
+    figure: str  # loss curves, results/<figure>.png
+
+
+ENVS = {  # --env choices
+    "double_integrator": TrainEnv(DEMOS, FLOW_CHECKPOINT, "fm_training"),
+    "unicycle": TrainEnv(UNICYCLE_DEMOS, UNICYCLE_CHECKPOINT, "fm_training_unicycle"),
+}
 
 
 def mlp(in_dim: int, out_dim: int) -> nn.Sequential:
@@ -362,8 +380,8 @@ def val_loss_by_tau(model: nn.Module, data: dict[str, Any], val_idx: torch.Tenso
     return out
 
 
-def plot_training(history: dict[str, list[float]], best_epoch: int, by_tau: list[float]) -> None:
-    """results/fm_training.png: (a) loss per epoch, (b) validation loss per tau bin"""
+def plot_training(history: dict[str, list[float]], best_epoch: int, by_tau: list[float], fig_name: str) -> None:
+    """results/<fig_name>.png: (a) loss per epoch, (b) validation loss per tau bin"""
     import matplotlib.pyplot as plt
     from matplotlib.ticker import FormatStrFormatter, LogLocator, NullFormatter
 
@@ -392,12 +410,12 @@ def plot_training(history: dict[str, list[float]], best_epoch: int, by_tau: list
     ax_t.set_xlabel(r"$\tau$ (bin center)")
     ax_t.set_ylabel("validation loss")
     ax_t.set_title(r"(b) validation loss per $\tau$ bin")
-    save_figure(fig, "fm_training")
+    save_figure(fig, fig_name)
 
 
-def run_full() -> None:
-    """Train VelocityNet on all demonstrations for EPOCHS epochs, save checkpoints/flow.pt and results/fm_training.png"""
-    data = load_demos(DEMOS)
+def run_full(env: TrainEnv) -> None:
+    """Train VelocityNet on all demonstrations of env for EPOCHS epochs, save its checkpoint and loss curves"""
+    data = load_demos(env.demos)
     train_idx, val_idx, val_episodes = split_episodes(data["episode"])
     print(f"split: train {len(train_idx)} pairs / {len(data['scene_seed']) - len(val_episodes)} episodes, "
           f"val {len(val_idx)} pairs / {len(val_episodes)} episodes")
@@ -409,26 +427,26 @@ def run_full() -> None:
     seconds = time.perf_counter() - t0
     print(f"trained {EPOCHS} epochs in {seconds / 60:.1f} min")
 
-    settings = {"data": DEMOS.name, "epochs": EPOCHS, "batch_size": BATCH_SIZE, "lr": LR, "seed": 0,
+    settings = {"data": env.demos.name, "epochs": EPOCHS, "batch_size": BATCH_SIZE, "lr": LR, "seed": 0,
                 "val_frac": VAL_FRAC, "val_seed": VAL_SEED, "train_seconds": round(seconds, 1)}
-    save_checkpoint(FLOW_CHECKPOINT, "flow", model, data, history, best_epoch, val_episodes, settings)
-    ck = torch.load(FLOW_CHECKPOINT)
+    save_checkpoint(env.checkpoint, "flow", model, data, history, best_epoch, val_episodes, settings)
+    ck = torch.load(env.checkpoint)
     print(f"reloaded with torch.load (weights_only=True): keys {sorted(ck)}")
 
     by_tau = val_loss_by_tau(model, data, val_idx)
     print("validation loss per tau bin: " + " ".join(f"{v:.3f}" for v in by_tau))
-    plot_training(history, best_epoch, by_tau)
+    plot_training(history, best_epoch, by_tau, env.figure)
 
 
-def run_plot_only() -> None:
-    """Redraw results/fm_training.png from checkpoints/flow.pt and the held-out episodes of data/demos.npz"""
-    model, ck = load_flow()
+def run_plot_only(env: TrainEnv) -> None:
+    """Redraw the loss curves of env from its checkpoint and the held-out episodes of its demonstrations"""
+    model, ck = load_flow(env.checkpoint)
     data = load_demos(DATA_DIR / ck["settings"]["data"])
     val_idx = torch.nonzero(torch.isin(data["episode"], ck["val_episodes"])).squeeze(1)
     by_tau = val_loss_by_tau(model, data, val_idx)
     print(f"best epoch {ck['best_epoch']}: val {ck['history']['val'][ck['best_epoch'] - 1]:.4f}")
     print("validation loss per tau bin: " + " ".join(f"{v:.3f}" for v in by_tau))
-    plot_training(ck["history"], ck["best_epoch"], by_tau)
+    plot_training(ck["history"], ck["best_epoch"], by_tau, env.figure)
 
 
 def check_chunks(policy: Any, fig_name: str, label: str = "sampled chunk") -> None:
@@ -589,12 +607,15 @@ def run_toy() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Flow-matching policy")
+    parser.add_argument("--env", choices=list(ENVS), default="double_integrator", help="robot whose demonstrations are used")
     parser.add_argument("--check", action="store_true", help="shape, sampler and loss checks")
     parser.add_argument("--toy", action="store_true", help="two-mode 2D toy: flow matching against MSE")
     parser.add_argument("--small", action="store_true", help=f"train {SMALL_EPOCHS} epochs on data/demos_small.npz, save nothing")
-    parser.add_argument("--plot-only", action="store_true", help="redraw results/fm_training.png from checkpoints/flow.pt")
+    parser.add_argument("--plot-only", action="store_true", help="redraw the loss curves from the checkpoint")
     parser.add_argument("--check-chunks", action="store_true", help="sampled chunks against the expert's on held-out pairs")
     args = parser.parse_args()
+    if args.env != "double_integrator" and (args.check or args.toy or args.small or args.check_chunks):
+        parser.error("--env unicycle applies to the training and --plot-only")
 
     if args.check:
         check()
@@ -603,8 +624,8 @@ if __name__ == "__main__":
     elif args.small:
         run_small()
     elif args.plot_only:
-        run_plot_only()
+        run_plot_only(ENVS[args.env])
     elif args.check_chunks:
         check_chunks(load_policy(), "fm_chunks")
     else:
-        run_full()
+        run_full(ENVS[args.env])
